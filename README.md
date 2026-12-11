@@ -51,6 +51,29 @@ Measured on `Qwen4-35B-A3B` (5-prompt agent/coding suite via [`scripts/bench.sh`
 - **Apple Silicon Mac** running **macOS 26.4+** with Xcode Metal Toolchain installed (`xcodebuild -downloadComponent MetalToolchain` if building from source).
 - For **24 GB Macs** running hybrid / large Q4 models with higher memory budgets, ensure `sudo sysctl iogpu.wired_limit_mb=20480` is set if targeting `> 16 GiB` wired memory, or override `MEM=auto`.
 
+### Option A: Download Pre-built Model (Fastest)
+
+Skip building the hybrid GGUF from scratch — download the ready-made model from Hugging Face:
+
+```zsh
+# 1. Clone and build Synapse
+git clone https://github.com/adityasinghborana/synapse.git
+cd synapse
+make install MODEL=unsloth/Qwen4-35B-A3B-GGUF
+make -j8
+
+# 2. Download the hybrid model (~25.5 GB)
+huggingface-cli download adityaogresto/Qwen4-35B-A3B-Hybrid \
+  --local-dir ../hybrid-models/iq2nonexp-q4early4
+
+# 3. Serve it
+./scripts/serve_hybrid.sh
+```
+
+The model is self-contained (both GGUF shards included). No external dependencies beyond the DFlash2 draft model, which `serve_hybrid.sh` fetches automatically.
+
+### Option B: Build from Source
+
 ### Build
 ```zsh
 make install MODEL=unsloth/Qwen4-35B-A3B-GGUF
@@ -81,6 +104,16 @@ Environment overrides in `scripts/serve_hybrid.sh`:
   `./scripts/serve_hybrid.sh --default-reasoning-effort low`
 - **Higher long-context KV precision + deterministic verification:**
   `KV_FORMAT=int8 ./scripts/serve_hybrid.sh --verify-rows all`
+
+### Serve Inkling 2 Mini with the existing MLX oQ3e checkpoint
+
+```zsh
+./scripts/serve_inkling.sh
+```
+
+The launcher uses Axon's local `Inkling-2-Mini-oQ3e-mtp` checkpoint and cached `incoai/Inkling-2-Mini-DFlash2` draft. Set `MODEL_DIR` and `DRAFT` to use other local directories. The server defaults to `127.0.0.1:8081`, 8K context, BF16 KV, and an 18 GB Metal memory budget. Override the defaults with `PORT`, `CTX`, and `MEM`.
+
+On a 24 GB M4 Pro, three warmed text requests at temperature 0 and 192 output tokens each reached a median **66.1 wall / 69.2 decode tok/s**, compared with **45.7 wall / 49.1 decode tok/s** on oMLX 0.8.4 with adaptive DSpark. Synapse served the original target weights with all routed experts resident. DFlash2 uses its separate draft, whose projections Synapse packs as 4-bit at load time. Greedy output varied across engines in this test. Vision was smoke-tested with an image request.
 
 ---
 
