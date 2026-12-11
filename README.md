@@ -1,0 +1,119 @@
+# Synapse
+
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Apple%20silicon%20(macOS%2026.4%2B)-black.svg)](#quick-start)
+
+**A standalone local inference engine for Apple Silicon, tuned for high-throughput MoE serving and 1M-token context on 24 GB unified memory.**
+
+Synapse is built on top of **[Splash](https://github.com/incoai/splash)** (v1.8.0, Apache-2.0), preserving its specialized Metal kernels, [DFlash2](https://inco.ai/blog/dflash2/) speculative decoding, automatic memory planner, SSD KV spilling, and OpenAI/Anthropic-compatible HTTP server, while adding Apple Silicon bandwidth calibration, MoE `ExpertStore` scheduling optimizations, heterogeneous quantization splicing, and 1M-context serving scripts.
+
+---
+
+## Benchmarks (Apple M4 Pro, 16-Core GPU, 24 GB Unified Memory)
+
+Measured on `Qwen4-35B-A3B` (5-prompt agent/coding suite via [`scripts/bench.sh`](scripts/bench.sh); logit fidelity measured across 96 prefixes via [`dev/benchmarks/logit_compare.py`](dev/benchmarks/logit_compare.py) against `UD-Q4_K_M`):
+
+| Configuration | Residency | Wall Avg / Max | Decode Avg / Max | Avg TTFT | Top-1 Agreement vs `UD-Q4_K_M` | Median KL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `UD-Q4_K_M` (Splash 1.8.0 baseline, 32K ctx) | Partial SSD spill | 37.4 / 44.4 tok/s | 50.6 tok/s | — | — (reference) | — |
+| `UD-Q4_K_M` + **Synapse engine opts** (16K ctx) | 63.5% (6,502 / 10,240) | 52.8 / 69.4 tok/s | 68.5 / 83.1 tok/s | 659.8 ms | — (reference) | — |
+| `UD-IQ2_M` + calibrated BW (32K ctx) | 100% (12,529 MiB) | 102.9 / 128.5 tok/s | 112.4 / 136.1 tok/s | 127.8 ms | 92.71% (89/96) | 1.60e-3 |
+| **`hybrid-iq2nonexp-q4early4`** (16K ctx, `MEM=18200M`) | **100%** (13,273 MiB) | **107.2 / 149.3 tok/s** | **120.4 / 159.5 tok/s** | 131.2 ms | **93.75% (90/96)** | **6.45e-4** |
+| **`hybrid-iq2nonexp-q4early4`** (**1M / 1024K ctx**, SSD KV spill, GUI load) | 80% floor (10,848 MiB) | — | 72.4 cold / 77.9 warm tok/s | 133.8 ms (warm) | **93.75% (90/96)** | **6.45e-4** |
+
+> **Why `hybrid-iq2nonexp-q4early4` works:** In `UD-IQ2_M`, early layers `blk.0..7` are compressed down to ~2 bits (`IQ2_S`), while `blk.8..39` remain ~3 bits (`IQ3_XXS`/`IQ3_S`). Upgrading only `blk.0..3` to `UD-Q4_K_M` while keeping `UD-IQ2_M`'s non-experts (`output.weight`, attention, routers — saving 751 MiB) fits **100% resident on 24 GB**, raises top-1 agreement above pure `UD-IQ2_M` (**93.75%** vs 92.71%), cuts median KL **2.5×**, and avoids cross-build LM-head boundary spikes.
+
+---
+
+## What Synapse Changed Over Upstream Splash
+
+### 1. Metal Bandwidth Calibration & Benchmarking
+- [`scripts/bw_probe.sh`](scripts/bw_probe.sh) & [`scripts/bw_probe.swift`](scripts/bw_probe.swift): Measures isolated GPU memory bandwidth using Splash's 256 MiB best-of-N buffer methodology (`251.97 GB/s` on M4 Pro 16-core).
+- [`scripts/patch_calibration.py`](scripts/patch_calibration.py) & [`runtime/metal/DeviceCapabilities.hpp`](runtime/metal/DeviceCapabilities.hpp): Added `{GpuClass::Apple9, 16, 251'097'795'362}` snapped to Splash's 1.05ⁿ grid.
+- [`dev/benchmarks/backend_benchmark.mm`](dev/benchmarks/backend_benchmark.mm): Added `--max-memory BYTES` so `--scenario logits` runs cleanly within 24 GB unified memory limits.
+
+### 2. MoE `ExpertStore`, Scheduler & Speculative Lookup Improvements
+- [`runtime/model/ExpertStore.cpp`](runtime/model/ExpertStore.cpp): Tuned `kCycleRows = 16`, disabled decode `read_ahead` (`use != LoadUse::Decode`), added scan-protected prefill routing (`loadUse == LoadUse::Prefill || longChunk(rows)`), and set `publish(false)` in `load()`.
+- [`runtime/model/SlotRecycler.hpp`](runtime/model/SlotRecycler.hpp) & [`runtime/model/SlotRecycler.cpp`](runtime/model/SlotRecycler.cpp): Added saturating LFU `hits_` prefix scan in `oldest(Frequent, load)` to retain hot routed experts under streaming pressure.
+- [`runtime/model/RuntimeArenas.hpp`](runtime/model/RuntimeArenas.hpp) & [`runtime/model/StepCosts.cpp`](runtime/model/StepCosts.cpp): Set `kPrefillGroupChunks = 2` and `passed = std::max(passed, lanes)` in `CostLine::choose`.
+- [`runtime/model/LookupProposals.hpp`](runtime/model/LookupProposals.hpp), [`LookupProposals.cpp`](runtime/model/LookupProposals.cpp), [`Runtime.cpp`](runtime/model/Runtime.cpp): Added `LookupIndex::matchSuffix` and rolling 65K `sessionLookup` across requests.
+
+### 3. Hybrid GGUF Tooling & Launch Scripts
+- [`scripts/build_hybrid_gguf.py`](scripts/build_hybrid_gguf.py): Splices layer ranges across `UD-Q4_K_M` and `UD-IQ2_M` GGUF shards (`--nonexp-from {q4,q2}`, `--q4-layers`) while symlinking the shared 10.7 GiB `per_layer_token_embd.weight` shard 2.
+- [`scripts/serve_hybrid.sh`](scripts/serve_hybrid.sh): Launches the hybrid model with `1048576` (`1M`) context, SSD KV spilling (`--max-cache-disk auto`), `--kv-format nvfp4`, `--state-format bf16`, and OpenAI/Anthropic endpoints on `127.0.0.1:8080`.
+- [`scripts/serve_iq2.sh`](scripts/serve_iq2.sh), [`scripts/bench.sh`](scripts/bench.sh), [`scripts/ab_compare.py`](scripts/ab_compare.py), [`scripts/ssd_watch.sh`](scripts/ssd_watch.sh).
+
+---
+
+## Quick Start
+
+### Requirements
+- **Apple Silicon Mac** running **macOS 26.4+** with Xcode Metal Toolchain installed (`xcodebuild -downloadComponent MetalToolchain` if building from source).
+- For **24 GB Macs** running hybrid / large Q4 models with higher memory budgets, ensure `sudo sysctl iogpu.wired_limit_mb=20480` is set if targeting `> 16 GiB` wired memory, or override `MEM=auto`.
+
+### Build
+```zsh
+make install MODEL=unsloth/Qwen4-35B-A3B-GGUF
+make -j8
+```
+
+### Build the Hybrid Model (`hybrid-iq2nonexp-q4early4`)
+Requires `UD-Q4_K_M` and `UD-IQ2_M` cached in Hugging Face Hub (`~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/`) plus `incoai/Qwen4-35B-A3B-DFlash2`:
+
+```zsh
+.venv/bin/python scripts/build_hybrid_gguf.py \
+  --nonexp-from q2 \
+  --q4-layers 0,1,2,3 \
+  --out-dir ../hybrid-models/iq2nonexp-q4early4
+```
+
+### Serve Locally (1M Context Default)
+```zsh
+./scripts/serve_hybrid.sh
+```
+
+Environment overrides in `scripts/serve_hybrid.sh`:
+- **Max speed (< 80K context, 100% resident if RAM is free):**
+  `MEM=18200M EXPERT_MEM=auto CTX=32768 CACHE_DISK=0 ./scripts/serve_hybrid.sh`
+- **Machines with 32 GB+ RAM:**
+  `MEM=auto EXPERT_MEM=auto ./scripts/serve_hybrid.sh` (or run pure `UD-Q4_K_M` directly)
+- **Shorter thinking budget by default:**
+  `./scripts/serve_hybrid.sh --default-reasoning-effort low`
+- **Higher long-context KV precision + deterministic verification:**
+  `KV_FORMAT=int8 ./scripts/serve_hybrid.sh --verify-rows all`
+
+---
+
+## API Endpoints
+
+When running (`http://127.0.0.1:8080`), Synapse exposes the upstream Splash HTTP server ([`server/server.py`](server/server.py)):
+- `GET /ready` (`{"status":"ready"}`) & `GET /status`
+- `GET /v1/models`
+- **OpenAI:** `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/chat/completions/count_tokens`
+- **Anthropic:** `POST /v1/messages`, `POST /v1/messages/count_tokens`
+
+```zsh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b-hybrid",
+    "messages": [{"role": "user", "content": "Explain speculative decoding in one sentence."}]
+  }'
+```
+
+*(By default `scripts/serve_hybrid.sh` passes `--served-model-name qwen4-35b-hybrid --announce-served-name`, so `/v1/models` lists both `qwen4-35b-hybrid` and `unsloth/Qwen4-35B-A3B-GGUF:Hybrid-IQ2NonExpQ4Early4` pointing to the same loaded model.)*
+
+---
+
+## Supported Architectures & Documentation
+
+Synapse retains Splash's full multi-family support (`Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Qwen3.5-122B-A10B`, `Qwen3.8-Flash-Next`, `Flint`, `Inkling-2-Mini`) across GGUF and MLX formats (`affine 2–8 bit`, `mxfp4`, `mxfp8`, `nvfp4`).
+
+See [`docs/README.md`](docs/README.md) for upstream architecture, API details, and testing documentation.
+
+---
+
+## Attribution & License
+
+- **Built on [Splash](https://github.com/incoai/splash)** (v1.8.0) by incoai — core Metal inference engine, DFlash2 speculative decoding, memory planner, and HTTP server.
+- Licensed under **[Apache-2.0](LICENSE)**. GGUF kernels include MIT-licensed material from `llama.cpp`; see [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES). Model weights retain their respective upstream licenses (Qwen / Unsloth).
