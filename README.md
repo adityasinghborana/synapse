@@ -117,13 +117,25 @@ Environment overrides in `scripts/serve_hybrid.sh`:
 - **Higher long-context KV precision + deterministic verification:**
   `KV_FORMAT=int8 ./scripts/serve_hybrid.sh --verify-rows all`
 
-### Serve Inkling 2 Mini with the existing MLX oQ3e checkpoint
+### Serve Inkling 2 Mini (MLX oQ3e)
+
+Run the launcher from the repository root. It requires an Apple Silicon Mac with macOS 26.4+, Python 3.12–3.14, and the Xcode Metal toolchain.
 
 ```zsh
 ./scripts/serve_inkling.sh
 ```
 
-The launcher uses Axon's local `Inkling-2-Mini-oQ3e-mtp` checkpoint and cached `incoai/Inkling-2-Mini-DFlash2` draft. Set `MODEL_DIR` and `DRAFT` to use other local directories. The server defaults to `127.0.0.1:8081`, 8K context, BF16 KV, and an 18 GB Metal memory budget. Override the defaults with `PORT`, `CTX`, and `MEM`.
+On first run, Synapse downloads the target checkpoint and its DFlash2 draft from Hugging Face. [`mlx-community/Inkling-2-Mini-oQ3e-mtp`](https://huggingface.co/mlx-community/Inkling-2-Mini-oQ3e-mtp) · [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
+
+The server defaults to `127.0.0.1:8081`, 8K context, BF16 KV, and an 18 GB Metal memory budget. Override the port, context, and budget with `PORT`, `CTX`, and `MEM`.
+
+If you already have both checkpoints, pass their local directories.
+
+```zsh
+MODEL_DIR=/path/to/Inkling-2-Mini-oQ3e-mtp \
+  DRAFT=/path/to/Inkling-2-Mini-DFlash2 \
+  ./scripts/serve_inkling.sh
+```
 
 On a 24 GB M4 Pro, three warmed text requests at temperature 0 and 192 output tokens each reached a median **66.1 wall / 69.2 decode tok/s**, compared with **45.7 wall / 49.1 decode tok/s** on oMLX 0.8.4 with adaptive DSpark. Synapse served the original target weights with all routed experts resident. DFlash2 uses its separate draft, whose projections Synapse packs as 4-bit at load time. Greedy output varied across engines in this test. Vision was smoke-tested with an image request.
 
