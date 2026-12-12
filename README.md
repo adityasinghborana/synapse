@@ -47,26 +47,38 @@ Measured on `Qwen4-35B-A3B` (5-prompt agent/coding suite via [`scripts/bench.sh`
 
 ## Quick Start
 
-### Requirements
-- **Apple Silicon Mac** running **macOS 26.4+** with Xcode Metal Toolchain installed (`xcodebuild -downloadComponent MetalToolchain` if building from source).
-- For **24 GB Macs** running hybrid / large Q4 models with higher memory budgets, ensure `sudo sysctl iogpu.wired_limit_mb=20480` is set if targeting `> 16 GiB` wired memory, or override `MEM=auto`.
-
 ### Option A: Download Pre-built Model (Fastest)
 
-Skip building the hybrid GGUF from scratch — download the ready-made model from Hugging Face:
-
-```zsh
+```bash
 # 1. Clone and build Synapse
-git clone https://github.com/adityasinghborana/synapse.git
+git clone https://github.com/adityasinghborana/synapse
 cd synapse
-make install MODEL=unsloth/Qwen4-35B-A3B-GGUF
 make -j8
 
-# 2. Download the hybrid model (~25.5 GB)
+# 2. Download the pre-built hybrid model from Hugging Face
+# (25.5 GB total - self-contained, no external dependencies)
 huggingface-cli download adityaogresto/Qwen4-35B-A3B-Hybrid \
-  --local-dir ../hybrid-models/iq2nonexp-q4early4
+  --local-dir ./models/Qwen4-35B-A3B-Hybrid
 
-# 3. Serve it
+# 3. Serve the model
+./scripts/serve_hybrid.sh
+```
+
+### Option B: Build from Source
+
+```bash
+# 1. Clone and build Synapse
+git clone https://github.com/adityasinghborana/synapse
+cd synapse
+make -j8
+
+# 2. Build the hybrid GGUF (requires original Q4_K_M and IQ2_M models)
+python3 scripts/build_hybrid_gguf.py \
+  --q4-model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+  --iq2-model unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_M \
+  --output-dir ./models/Qwen4-35B-A3B-Hybrid
+
+# 3. Serve the model
 ./scripts/serve_hybrid.sh
 ```
 
