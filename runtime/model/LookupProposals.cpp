@@ -37,36 +37,6 @@ std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept 
   return std::span(tokens_).subspan(begin, std::min<size_t>(count, tokens_.size() - begin));
 }
 
-std::pair<LookupIndex::Match, std::span<const uint32_t>>
-LookupIndex::matchSuffix(std::span<const uint32_t> tail, uint32_t count) const noexcept {
-  if (tokens_.empty() || tail.size() < kMinimumMatch || !count)
-    return {};
-  const size_t start = tail.size() > kLongestMatch ? tail.size() - kLongestMatch : 0;
-  uint32_t state = 0, len = 0;
-  for (size_t i = start; i < tail.size(); ++i) {
-    const uint32_t tok = tail[i];
-    while (state != kNone && find(state, tok) == kNone) {
-      state = states_[state].link;
-      len = state == kNone ? 0 : states_[state].length;
-    }
-    if (state == kNone) {
-      state = 0;
-      len = 0;
-    } else {
-      state = edges_[find(state, tok)].to;
-      ++len;
-    }
-  }
-  if (len < kMinimumMatch)
-    return {};
-  const uint32_t end = states_[state].recent;
-  const size_t begin = size_t{end} + 1;
-  if (begin >= tokens_.size())
-    return {};
-  return {Match{std::min(len, kLongestMatch), end},
-          std::span(tokens_).subspan(begin, std::min<size_t>(count, tokens_.size() - begin))};
-}
-
 uint32_t LookupIndex::find(uint32_t state, uint32_t token) const noexcept {
   const uint64_t mask = slots_.size() - 1;
   for (uint64_t slot = slotHash(state, token) & mask;; slot = (slot + 1) & mask) {

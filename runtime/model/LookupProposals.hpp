@@ -10,7 +10,6 @@
 #include <array>
 #include <cstdint>
 #include <span>
-#include <utility>
 #include <vector>
 
 namespace splash::model {
@@ -58,10 +57,6 @@ public:
   // followed the match's occurrence, at most as far as the latest token.
   // Empty without a match.
   [[nodiscard]] std::span<const uint32_t> proposals(uint32_t count) const noexcept;
-  // Longest suffix match of `tail` (up to kLongestMatch tokens) inside this
-  // index and up to `count` tokens that followed it.
-  [[nodiscard]] std::pair<Match, std::span<const uint32_t>> matchSuffix(std::span<const uint32_t> tail,
-                                                                        uint32_t count) const noexcept;
 
 private:
   static constexpr uint32_t kNone = UINT32_MAX;

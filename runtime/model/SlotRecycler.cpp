@@ -102,27 +102,10 @@ void SlotRecycler::prepend(uint32_t slot, List list) {
   links_.prepend(slots(list), slot);
 }
 
-uint32_t SlotRecycler::oldest(List list, uint64_t load) {
+uint32_t SlotRecycler::oldest(List list, uint64_t load) const {
   uint32_t slot = list == Recent ? recent_.head : frequent_.head;
   while (slot != kNone && lastLoad_[slot] == load) slot = links_.next[slot];
-  if (list != Frequent || slot == kNone) return slot;
-  uint32_t best = slot;
-  uint8_t bestHits = hits_[slot];
-  uint32_t cur = links_.next[slot];
-  for (uint32_t seen = 1; cur != kNone && seen < 12; cur = links_.next[cur]) {
-    if (lastLoad_[cur] == load) continue;
-    ++seen;
-    if (hits_[cur] < bestHits) {
-      best = cur;
-      bestHits = hits_[cur];
-      if (bestHits <= 1) break;
-    }
-  }
-  // Age skipped slots along the prefix so stale hubs eventually cool down.
-  for (uint32_t age = frequent_.head; age != kNone && age != best; age = links_.next[age]) {
-    if (lastLoad_[age] != load && hits_[age] > 1) hits_[age] >>= 1;
-  }
-  return best;
+  return slot;
 }
 
 void SlotRecycler::addGhost(uint64_t key, List list) {
@@ -201,7 +184,6 @@ void SlotRecycler::touch(uint32_t slot, uint64_t load, bool chunk) {
   lastLoad_[slot] = load;
   // A scan moves nothing; another use makes a key of T1 frequent.
   if (chunk) return;
-  if (hits_[slot] < 255) ++hits_[slot];
   unlink(slot);
   scan_[slot] = 0;
   append(slot, Frequent);
@@ -255,7 +237,6 @@ uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
   key_[slot] = key;
   lastLoad_[slot] = load;
   scan_[slot] = chunk;
-  hits_[slot] = frequent ? 2 : (chunk ? 0 : 1);
   slotOf_.insert(key, slot);
   if (frequent) append(slot, Frequent);
   else if (chunk) prepend(slot, Recent);
@@ -270,7 +251,6 @@ void SlotRecycler::free(uint32_t slot) {
     free_.push_back(slot);
   }
   scan_[slot] = 0;
-  hits_[slot] = 0;
   lastLoad_[slot] = 0;
 }
 
@@ -283,7 +263,6 @@ void SlotRecycler::reset() {
   for (uint32_t slot = size(); slot-- > 0;) free_.push_back(slot);
   std::ranges::fill(list_, uint8_t{Free});
   std::ranges::fill(scan_, uint8_t{0});
-  std::ranges::fill(hits_, uint8_t{0});
   std::ranges::fill(lastLoad_, 0);
 }
 
@@ -299,7 +278,6 @@ void SlotRecycler::resize(uint32_t slots) {
   }
   list_.resize(slots, Free);
   scan_.resize(slots, 0);
-  hits_.resize(slots, 0);
   links_.previous.resize(slots);
   links_.next.resize(slots);
   key_.resize(slots);
@@ -350,8 +328,6 @@ void SlotRecycler::compact(uint32_t slots, const std::function<void(uint32_t)> &
     lastLoad_[to] = lastLoad_[from];
     scan_[to] = scan_[from];
     scan_[from] = 0;
-    hits_[to] = hits_[from];
-    hits_[from] = 0;
     slotOf_.erase(key_[to]);
     slotOf_.insert(key_[to], to);
     moved(from, to);

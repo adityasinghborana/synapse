@@ -58,7 +58,7 @@ public:
   // cannot move it. Qwen3.6-35B-A3B's consecutive cycles at one step differ
   // by a median of 2-6% and a p90 of 5-10%, as routing varies; Qwen3.8-27B's
   // by 0.5% and 1.1%.
-  static constexpr uint32_t kReplays = 3;
+  static constexpr uint32_t kReplays = 5;
   // Work that slows a whole measurement, another app's or model's on the
   // GPU, slows every replay alike, which no spread between replays shows: on
   // a 64 GB M5 Pro beside a model decoding eight lanes, the tables of

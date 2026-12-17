@@ -5,7 +5,7 @@
 
 **A standalone local inference engine for Apple Silicon, tuned for high-throughput MoE serving and 1M-token context on 24 GB unified memory.**
 
-Synapse is built on top of **[Splash](https://github.com/incoai/splash)** (v1.8.0, Apache-2.0), preserving its specialized Metal kernels, [DFlash2](https://inco.ai/blog/dflash2/) speculative decoding, automatic memory planner, SSD KV spilling, and OpenAI/Anthropic-compatible HTTP server, while adding Apple Silicon bandwidth calibration, MoE `ExpertStore` scheduling optimizations, heterogeneous quantization splicing, and 1M-context serving scripts.
+Synapse is built on top of **[Splash](https://github.com/incoai/splash)** (v1.8.2, Apache-2.0), preserving its specialized Metal kernels, [DFlash2](https://inco.ai/blog/dflash2/) speculative decoding, automatic memory planner, SSD KV spilling, and OpenAI/Anthropic-compatible HTTP server, while adding Apple Silicon bandwidth calibration, MoE `ExpertStore` scheduling optimizations, heterogeneous quantization splicing, and 1M-context serving scripts.
 
 ---
 
@@ -32,11 +32,10 @@ Measured on `Qwen4-35B-A3B` (5-prompt agent/coding suite via [`scripts/bench.sh`
 - [`scripts/patch_calibration.py`](scripts/patch_calibration.py) & [`runtime/metal/DeviceCapabilities.hpp`](runtime/metal/DeviceCapabilities.hpp): Added `{GpuClass::Apple9, 16, 251'097'795'362}` snapped to Splash's 1.05ⁿ grid.
 - [`dev/benchmarks/backend_benchmark.mm`](dev/benchmarks/backend_benchmark.mm): Added `--max-memory BYTES` so `--scenario logits` runs cleanly within 24 GB unified memory limits.
 
-### 2. MoE `ExpertStore`, Scheduler & Speculative Lookup Improvements
-- [`runtime/model/ExpertStore.cpp`](runtime/model/ExpertStore.cpp): Tuned `kCycleRows = 16`, disabled decode `read_ahead` (`use != LoadUse::Decode`), added scan-protected prefill routing (`loadUse == LoadUse::Prefill || longChunk(rows)`), and set `publish(false)` in `load()`.
-- [`runtime/model/SlotRecycler.hpp`](runtime/model/SlotRecycler.hpp) & [`runtime/model/SlotRecycler.cpp`](runtime/model/SlotRecycler.cpp): Added saturating LFU `hits_` prefix scan in `oldest(Frequent, load)` to retain hot routed experts under streaming pressure.
-- [`runtime/model/RuntimeArenas.hpp`](runtime/model/RuntimeArenas.hpp) & [`runtime/model/StepCosts.cpp`](runtime/model/StepCosts.cpp): Set `kPrefillGroupChunks = 2` and `passed = std::max(passed, lanes)` in `CostLine::choose`.
-- [`runtime/model/LookupProposals.hpp`](runtime/model/LookupProposals.hpp), [`LookupProposals.cpp`](runtime/model/LookupProposals.cpp), [`Runtime.cpp`](runtime/model/Runtime.cpp): Added `LookupIndex::matchSuffix` and rolling 65K `sessionLookup` across requests.
+### 2. MoE `ExpertStore` & M4 Pro (`Apple9`) Kernel Calibration Improvements
+- [`runtime/model/ExpertStore.cpp`](runtime/model/ExpertStore.cpp): Preserves Splash 1.8.2's ARC `SlotRecycler` and decode `read_ahead`, eliminates empty-round `SsdReaders::Batch` heap allocations, reuses `plannedExperts` buffers across loads, and skips redundant resize recalculations (`publish(false)`).
+- [`runtime/ops/KernelCalibration.hpp`](runtime/ops/KernelCalibration.hpp): Enables 64-row MoE prefill tiles (`wideTileRoutes = 128`) for 16+ core Apple9 GPUs (`kApple9ProMoe`).
+- [`runtime/model/StepCosts.hpp`](runtime/model/StepCosts.hpp): Uses 5 startup replays (`kReplays = 5`) for tighter median verify-row cost calibration within the 5-page startup runway.
 
 ### 3. Hybrid GGUF Tooling & Launch Scripts
 - [`scripts/build_hybrid_gguf.py`](scripts/build_hybrid_gguf.py): Splices layer ranges across `UD-Q4_K_M` and `UD-IQ2_M` GGUF shards (`--nonexp-from {q4,q2}`, `--q4-layers`) while symlinking the shared 10.7 GiB `per_layer_token_embd.weight` shard 2.
@@ -172,5 +171,5 @@ See [`docs/README.md`](docs/README.md) for upstream architecture, API details, a
 
 ## Attribution & License
 
-- **Built on [Splash](https://github.com/incoai/splash)** (v1.8.0) by incoai — core Metal inference engine, DFlash2 speculative decoding, memory planner, and HTTP server.
+- **Built on [Splash](https://github.com/incoai/splash)** (v1.8.2) by incoai — core Metal inference engine, DFlash2 speculative decoding, memory planner, and HTTP server.
 - Licensed under **[Apache-2.0](LICENSE)**. GGUF kernels include MIT-licensed material from `llama.cpp`; see [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES). Model weights retain their respective upstream licenses (Qwen / Unsloth).

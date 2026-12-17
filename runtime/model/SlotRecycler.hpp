@@ -123,8 +123,8 @@ private:
   void unlink(uint32_t slot);
   void append(uint32_t slot, List list);
   void prepend(uint32_t slot, List list);
-  // The victim slot of `list` the load does not use, or none.
-  [[nodiscard]] uint32_t oldest(List list, uint64_t load);
+  // The least recently used slot of `list` the load does not use, or none.
+  [[nodiscard]] uint32_t oldest(List list, uint64_t load) const;
   // Recycles a slot of T1 or T2 (ARC's REPLACE, `frequentGhost` when the
   // key T2 gave up claims it): its key becomes a ghost, unless a scan brought
   // it.
@@ -139,7 +139,7 @@ private:
   // those past `slots` to free places below it.
   void keepGhosts(uint32_t slots);
 
-  std::vector<uint8_t> list_, scan_, hits_;
+  std::vector<uint8_t> list_, scan_;
   Links links_;
   std::vector<uint32_t> free_;
   std::vector<uint64_t> key_, lastLoad_;

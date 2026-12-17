@@ -430,7 +430,7 @@ StepCosts::Choice CostLine::choose(std::span<const std::span<const float>> chanc
     const auto above = std::ranges::count_if(chances[lane], [&](float chance) { return chance >= floor; });
     passed += std::min({1 + static_cast<uint32_t>(above), holds[lane], kBlockRows});
   }
-  passed = std::max(passed, lanes);
+  passed = std::max(passed, kBlockRows);
   if (const auto next = std::ranges::upper_bound(classes_[lanes - 1], passed); next != classes_[lanes - 1].end())
     choice.step.rows = std::min(choice.step.rows, *next - 1);
   return choice;

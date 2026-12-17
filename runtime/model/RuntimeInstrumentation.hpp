@@ -72,6 +72,8 @@ public:
   // not teach; none gives the choice back. For measuring steps' costs by
   // their rows, and for steps whose lanes take fewer rows than they hold.
   static void forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor = 0.0F);
+  // Start a benchmark answer without lookup matches from another answer.
+  static void clearSessionLookup(Runtime &runtime);
   // With `laneRows` R, every later decode cycle is a plain step: no draft
   // dispatch runs, and each lane verifies a chain of R rows that all hold its
   // anchor (R = 1: the anchor alone; more: the copied rows of another
