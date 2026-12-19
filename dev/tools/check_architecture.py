@@ -112,6 +112,7 @@ CONCRETE_MODEL_HEADERS = (
     "model/Inkling2LoopSteps.hpp",
     "model/Inkling2LoopTarget.hpp",
     "model/ModelFactory.hpp",
+    "model/MuseGlimmer.hpp",
     "model/Qwen3_6Moe.hpp",
     "model/Qwen3_8.hpp",
     "model/Qwen4Exp.hpp",

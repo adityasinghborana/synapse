@@ -178,6 +178,19 @@ INKLING2_JSON = ToolCallSyntax(
     json_name_key="name",
     json_arguments_key="args",
 )
+# Muse Glimmer 1.5's ATEM XML tags, multi-token plain text.
+ATEM_XML = ToolCallSyntax(
+    name_open='<atem:invoke name="',
+    name_close='">\n',
+    key_open='<atem:parameter name="',
+    key_close='">',
+    value_open="",
+    value_close="</atem:parameter>\n",
+    arguments_close="</atem:invoke>\n",
+    tags_are_tokens=False,
+    call_tag="<atem:function_calls>\n",
+    call_close="</atem:function_calls>",
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -209,8 +222,8 @@ class ChatFormat:
     # answer is the text outside other blocks. The first opens an answer.
     text_frames: tuple[str, ...] = ()
     text_close: str | None = None
-    # The token of call_syntax.call_tag.
-    call_open_id: int
+    # The token of call_syntax.call_tag, or None where call_tag is multi-token text.
+    call_open_id: int | None
     # The layout of a call.
     call_syntax: ToolCallSyntax
     # Whether a request's reasoning effort or enable_thinking reaches the
@@ -247,6 +260,11 @@ class ChatFormat:
     # The template's placeholder for one image, one token, which the server
     # widens to the image's tokens; None for a template without one.
     image_pad: str | None
+    # The tokens the server frames an image's widened tokens with, where its
+    # template writes the placeholder alone and the model's processor adds
+    # the frame (Muse Glimmer's replace_image_token): one token each, or None.
+    image_open: str | None = None
+    image_close: str | None = None
 
     def __post_init__(self):
         """A format frames its answer's text with a close or not at all, and
@@ -399,4 +417,24 @@ INKLING2 = ChatFormat(
     # placeholder one of the image's tokens, which preparation widens to all
     # of them (server/images.py prepare_inkling).
     image_pad="<|unused_200054|>",
+)
+MUSE_GLIMMER = ChatFormat(
+    stop_tokens=("<|end_of_text|>", "<|eot|>"),
+    think_open=" to=self<|message|>",
+    think_close="<|eom|>",
+    think_end_id=200007,
+    think_start_ids=(),
+    call_open_id=None,
+    call_syntax=ATEM_XML,
+    reasoning_switch=True,
+    calls_end_reasoning=False,
+    visible_tags=("<|start|>", "<|message|>", "<|eom|>"),
+    message_boundary="<|start|>",
+    turn_openings=("<|start|>user", "<|start|>assistant", "<|start|>tool "),
+    # Its template writes an image as <|patch|>, which the server widens to
+    # the image's tokens between <|image_start|> and <|image_end|>, as
+    # MuseGlimmerProcessor.replace_image_token does.
+    image_pad="<|patch|>",
+    image_open="<|image_start|>",
+    image_close="<|image_end|>",
 )

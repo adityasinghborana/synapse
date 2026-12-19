@@ -522,7 +522,7 @@ public:
   // first plan's input (swiGluInput). An updated gate or up runs separately.
   void addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
                  metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows = 0,
-                 PreparedInput normalized = {}) const;
+                 PreparedInput normalized = {}, LinearEpilogue downEpilogue = LinearEpilogue::Residual) const;
   // The layout the producer of a SwiGLU's normalized rows writes for its first
   // plan (addSwiGlu).
   [[nodiscard]] LinearInput swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows = 0) const;

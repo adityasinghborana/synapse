@@ -15,8 +15,11 @@ namespace splash::ops {
 // (ImageEncoder): Qwen3.5's (ops::Vision), a ViT over 16-pixel patches of two
 // frames whose merger has a LayerNorm of its own; and Inkling 2's
 // (ops::InklingVision), a ViT with a class token and LayerScale over
-// 20-pixel patches of one frame, merged into a projector without biases.
-enum class VisionTower : uint8_t { Qwen, Inkling };
+// 20-pixel patches of one frame, merged into a projector without biases; and
+// Muse Glimmer 1.5's (ops::MuseGlimmerVision), a ViT with 2D RoPE and 32x32
+// window attention over 14-pixel patches of one frame, pixel-shuffled 2x2
+// into a three-matrix projector without biases.
+enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer };
 
 // A vision tower's geometry. The defaults are Qwen3.5's 27 blocks;
 // outputHiddenSize, the width of the text model its merger projects into, is
@@ -39,6 +42,10 @@ struct VisionLayout final {
   uint32_t positionGridSide = 48;
   uint32_t patchSize = 16;
   uint32_t spatialMerge = 2;
+  // The width between the projector's matrices where it has three (Muse
+  // Glimmer's adapter, mergedHiddenSize -> projectorHiddenSize ->
+  // projectorHiddenSize -> outputHiddenSize); zero for a merger of two.
+  uint32_t projectorHiddenSize = 0;
 
   bool operator==(const VisionLayout &) const = default;
 };
@@ -61,10 +68,34 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
                                                    .patchSize = 20,
                                                    .spatialMerge = 2};
 
+// Muse Glimmer 1.5's tower (clip.vision.projector_type muse-glimmer, a
+// perception encoder): 50 blocks of width 1536, 16 heads of 96 with a 2D
+// RoPE, an exact-GELU MLP of 8960, 14-pixel RGB patches of two temporal
+// slices (1176 values, the GGUF's patch embedding per slice, stored padded
+// to 1280), a learned 32x32 position grid, attention within 32x32-patch windows
+// but in every fourth block and the last, and a 2x2 pixel shuffle (6144)
+// into its adapter of 4096 and the language projection.
+inline constexpr VisionLayout kMuseGlimmerVisionLayout{.tower = VisionTower::MuseGlimmer,
+                                                       .depth = 50,
+                                                       .hiddenSize = 1536,
+                                                       .patchDimension = 1176,
+                                                       .paddedPatchDimension = 1280,
+                                                       .intermediateSize = 8960,
+                                                       .paddedIntermediateSize = 8960,
+                                                       .mergedHiddenSize = 6144,
+                                                       .heads = 16,
+                                                       .headDimension = 96,
+                                                       .positionGridSide = 32,
+                                                       .patchSize = 14,
+                                                       .spatialMerge = 2,
+                                                       .projectorHiddenSize = 4096};
+
 // The layout of `tower` whose merger projects into a text model of
 // `outputHiddenSize`.
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
-  VisionLayout layout = tower == VisionTower::Inkling ? kInklingVisionLayout : VisionLayout{};
+  VisionLayout layout = tower == VisionTower::Inkling       ? kInklingVisionLayout
+                        : tower == VisionTower::MuseGlimmer ? kMuseGlimmerVisionLayout
+                                                            : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
 }
@@ -98,11 +129,15 @@ struct VisionWeights final {
   DenseWeights mergerDownProjection;
   metal::MetalBuffer classToken{};
   LayerNormWeights inputNorm{};
+  // Muse Glimmer's third projector matrix, into the text model's width
+  // (mergerDownProjection is then its adapter's second, of
+  // projectorHiddenSize).
+  DenseWeights mergerOutputProjection{};
 };
 
 // Input geometry shared by the frontend and runtime: RGB pixels in square
-// patches of the tower's side (Qwen's 16, the protocol's default, or
-// Inkling's 20), and the maximum number of patches per image.
+// patches of the tower's side (Qwen's 16, the protocol's default, Inkling's
+// 20 or Muse Glimmer's 14), and the maximum number of patches per image.
 inline constexpr uint32_t kImagePatchPixels = 16;
 inline constexpr uint32_t kImageChannels = 3;
 inline constexpr uint32_t kMaximumImagePatches = 16384;

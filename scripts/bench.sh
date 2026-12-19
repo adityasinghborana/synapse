@@ -2,7 +2,7 @@
 # Benchmark driver: starts splash serve, runs a fixed prompt suite, collects
 # tok/s + TTFT, stops the server, writes a JSON result.
 #
-# Usage: ./scripts/bench.sh <label> [model] [ctx]
+# Usage: scripts/bench.sh <label> [model] [ctx]
 #   label  - name for this run (used in output filename)
 #   model  - default unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_M
 #   ctx    - default 32768

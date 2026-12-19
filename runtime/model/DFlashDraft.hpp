@@ -85,6 +85,7 @@ struct DFlashDraftLayout final {
   uint32_t intermediateSize = 0;
   uint32_t attentionHeadDimension = 0;
   float rotaryTheta = 0.0F;
+  float rmsEpsilon = SPLASH_RMS_EPSILON;
   uint32_t selectorRank = 0;
   uint32_t kvHeads = 0;
   // Whether a block row attends only the block rows up to its own

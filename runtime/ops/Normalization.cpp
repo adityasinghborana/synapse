@@ -44,10 +44,23 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph,
                                     const NormWeights &weight,
                                     metal::MetalBuffer output, uint32_t width,
                                     uint32_t rows, LinearScratch scratch,
-                                    LinearInput layout) {
+                                    LinearInput layout, float epsilon) {
   const uint64_t bytes = uint64_t{rows} * width * 2;
   requireBytes(input, bytes, "norm input");
   requireBytes(output, bytes, "norm output");
+  if (epsilon != static_cast<float>(SPLASH_RMS_EPSILON)) {
+    if (layout != LinearInput::Plain) {
+      if (!weight.float32) throw std::invalid_argument("custom epsilon table RMS norm requires F32 weights");
+      requireTableScratch(scratch, layout, width, rows);
+      graph.add(normKernel(std::string("norm_rms_eps") + tableSuffix(layout) + "_decode", weight, width),
+                {input, weight.buffer, output, scratch.input, scratch.sums}, RmsNormEpsParams{width, epsilon},
+                {rows, 1, 1});
+      return {std::move(output), layout};
+    }
+    graph.add(normKernel("norm_rms_eps", weight, width), {std::move(input), weight.buffer, output},
+              RmsNormEpsParams{width, epsilon}, {rows, 1, 1});
+    return {};
+  }
   if (layout != LinearInput::Plain) {
     requireTableScratch(scratch, layout, width, rows);
     graph.add(normKernel(std::string("norm_rms") + tableSuffix(layout) + "_decode", weight, width),
@@ -61,6 +74,28 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph,
     graph.add(normKernel("norm_rms", weight, width), {std::move(input), weight.buffer, output},
               width, {rows, 1, 1});
   return {};
+}
+
+void Normalization::addUnweightedRms(metal::CommandGraph &graph, metal::MetalBuffer input, metal::MetalBuffer output,
+                                   uint32_t width, uint32_t rows, float epsilon) {
+  const uint64_t bytes = uint64_t{rows} * width * 2;
+  requireBytes(input, bytes, "norm input");
+  requireBytes(output, bytes, "norm output");
+  graph.add("norm_rms_unweighted_eps", {std::move(input), std::move(output)}, RmsNormEpsParams{width, epsilon},
+            {rows, 1, 1});
+}
+
+void Normalization::addPostResidualRms(metal::CommandGraph &graph, metal::MetalBuffer input, const NormWeights &weight,
+                                     metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t width,
+                                     uint32_t rows, float epsilon) {
+  if (!weight.float32) throw std::invalid_argument("post-residual RMS norm requires F32 weights");
+  const uint64_t bytes = uint64_t{rows} * width * 2;
+  requireBytes(input, bytes, "norm input");
+  requireBytes(residual, bytes, "norm residual");
+  requireBytes(output, bytes, "norm output");
+  graph.add(normKernel("norm_rms_residual_eps", weight, width),
+            {std::move(input), weight.buffer, std::move(residual), std::move(output)},
+            RmsNormEpsParams{width, epsilon}, {rows, 1, 1});
 }
 
 } // namespace splash::ops

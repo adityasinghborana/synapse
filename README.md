@@ -42,6 +42,12 @@ Measured on `Qwen4-35B-A3B` (5-prompt agent/coding suite via [`scripts/bench.sh`
 - [`scripts/serve_hybrid.sh`](scripts/serve_hybrid.sh): Launches the hybrid model with `1048576` (`1M`) context, SSD KV spilling (`--max-cache-disk auto`), `--kv-format nvfp4`, `--state-format bf16`, and OpenAI/Anthropic endpoints on `127.0.0.1:8080`.
 - [`scripts/serve_iq2.sh`](scripts/serve_iq2.sh), [`scripts/bench.sh`](scripts/bench.sh), [`scripts/ab_compare.py`](scripts/ab_compare.py), [`scripts/ssd_watch.sh`](scripts/ssd_watch.sh).
 
+### 4. Muse Glimmer 1.5 (Dense Vision-Language) Support
+- [`runtime/model/MuseGlimmer.hpp`](runtime/model/MuseGlimmer.hpp) & [`runtime/model/MuseGlimmer.cpp`](runtime/model/MuseGlimmer.cpp): a 52-layer **dense** causal transformer (no routed experts) with 3:1 hybrid Sliding-Window Attention (2048 tokens, RoPE θ 500 000) and unrotated NoPE global attention, sigmoid-gated attention outputs, dual post-residual RMS norms, and a softcapped (20.0) `logit_scale` vocabulary head.
+- [`runtime/model/MuseGlimmerVision.hpp`](runtime/model/MuseGlimmerVision.hpp) & [`runtime/ops/MuseGlimmerVision.cpp`](runtime/ops/MuseGlimmerVision.cpp): its perception encoder, loaded from a `muse-glimmer` mmproj (14-pixel patches), which rotates an image's rows at their own positions as text rather than by M-RoPE.
+- [`runtime/metal/kernels/shared/muse_glimmer_vision.metal`](runtime/metal/kernels/shared/muse_glimmer_vision.metal): the Metal vision kernels; [`dev/tests/engine/muse_glimmer_test.mm`](dev/tests/engine/muse_glimmer_test.mm) validates config inspection, normalization, logit finishing, KV2 gated paged attention (SWA-2047 RoPE + NoPE), and a Q8_0 GGUF round-trip.
+- [`scripts/serve_muse_glimmer.sh`](scripts/serve_muse_glimmer.sh): launches Muse Glimmer 1.5 with its vision tower, a 1M-capable context, and OpenAI/Anthropic endpoints.
+
 ---
 
 ## Quick Start
@@ -138,6 +144,16 @@ MODEL_DIR=/path/to/Inkling-2-Mini-oQ3e-mtp \
 
 On a 24 GB M4 Pro, three warmed text requests at temperature 0 and 192 output tokens each reached a median **66.1 wall / 69.2 decode tok/s**, compared with **45.7 wall / 49.1 decode tok/s** on oMLX 0.8.4 with adaptive DSpark. Synapse served the original target weights with all routed experts resident. DFlash2 uses its separate draft, whose projections Synapse packs as 4-bit at load time. Greedy output varied across engines in this test. Vision was smoke-tested with an image request.
 
+### Serve Muse Glimmer 1.5 (Dense VLM)
+
+Muse Glimmer 1.5 is a 30B **dense** vision-language model (no routed experts), served from a `muse-glimmer` GGUF together with its `mmproj` perception encoder. Being dense, it has no `--expert-memory` knob: the whole model is resident or spilled as one unit.
+
+```zsh
+./scripts/serve_muse_glimmer.sh
+```
+
+The server defaults to `127.0.0.1:8080`, 32K context, `nvfp4` KV, and the engine's automatic memory planner. Override with `MODEL`, `CTX`, `MEM`, `KV_FORMAT`, and `PORT`; point `MODEL_DIR` at a local checkpoint to serve offline, or set `LANGUAGE_ONLY=1` to skip the vision tower. The DFlash2 draft is taken from the family's released one; set `DRAFT` to override.
+
 ---
 
 ## API Endpoints
@@ -163,7 +179,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ## Supported Architectures & Documentation
 
-Synapse retains Splash's full multi-family support (`Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Qwen3.5-122B-A10B`, `Qwen3.8-Flash-Next`, `Flint`, `Inkling-2-Mini`) across GGUF and MLX formats (`affine 2–8 bit`, `mxfp4`, `mxfp8`, `nvfp4`).
+Synapse retains Splash's full multi-family support (`Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Qwen3.5-122B-A10B`, `Qwen3.8-Flash-Next`, `Flint`, `Inkling-2-Mini`, `Muse-Glimmer-1.5`) across GGUF and MLX formats (`affine 2–8 bit`, `mxfp4`, `mxfp8`, `nvfp4`).
 
 See [`docs/README.md`](docs/README.md) for upstream architecture, API details, and testing documentation.
 

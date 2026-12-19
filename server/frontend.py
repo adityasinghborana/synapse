@@ -405,7 +405,7 @@ class Frontend:
                 )
             except image_input.ImageError as error:
                 raise APIError(400, str(error)) from error
-            tokens += image.tokens
+            tokens += image.tokens + len(self._image_frame_ids())
             if check_context and tokens >= self.max_context:
                 raise ContextLengthError(
                     tokens, self.max_context - 1, image_tokens_only=True
@@ -423,10 +423,21 @@ class Frontend:
         except image_input.ImageError as error:
             raise APIError(400, str(error)) from error
 
-    @staticmethod
-    def _image_token_count(prompt_tokens, prepared):
-        """The prompt's length once each image's placeholder is widened."""
-        return len(prompt_tokens) + sum(image.tokens - 1 for image in prepared)
+    def _image_frame_ids(self):
+        """The tokens the chat format frames each image's tokens with, its
+        opening's and its close's (ChatFormat.image_open, image_close): none
+        for a template that writes its frame itself."""
+        return tuple(
+            self.tokenizer.convert_tokens_to_ids(tag)
+            for tag in (self.chat_format.image_open, self.chat_format.image_close)
+            if tag is not None
+        )
+
+    def _image_token_count(self, prompt_tokens, prepared):
+        """The prompt's length once each image's placeholder is widened, and
+        framed where the chat format frames it."""
+        frame = len(self._image_frame_ids())
+        return len(prompt_tokens) + sum(image.tokens - 1 + frame for image in prepared)
 
     def _expand_image_pads(self, prompt_tokens, prepared, positions):
         """Widens the template's single placeholder per image to the image's
@@ -436,8 +447,16 @@ class Frontend:
             raise ContextLengthError(token_count, self.max_context - 1)
         expanded, spans, cursor = [], [], 0
         pad_id = self.tokenizer.convert_tokens_to_ids(self.chat_format.image_pad)
+        open_id, close_id = (
+            self.tokenizer.convert_tokens_to_ids(tag) if tag is not None else None
+            for tag in (self.chat_format.image_open, self.chat_format.image_close)
+        )
         for position, image in zip(positions, prepared):
             expanded.extend(prompt_tokens[cursor:position])
+            # The opening of a frame the format writes around the image's
+            # tokens (Muse Glimmer's <|image_start|>), before its span.
+            if open_id is not None:
+                expanded.append(open_id)
             spans.append(
                 wire.ImageSpan(
                     len(expanded),
@@ -452,6 +471,8 @@ class Frontend:
                 )
             )
             expanded.extend([pad_id] * image.tokens)
+            if close_id is not None:
+                expanded.append(close_id)
             cursor = position + 1
         expanded.extend(prompt_tokens[cursor:])
         return expanded, tuple(spans)

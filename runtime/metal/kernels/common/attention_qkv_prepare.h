@@ -31,7 +31,8 @@ inline void full_qkv_storage_phase(
     device const float *rope_sin, device bfloat *queries,
     device const SplashKvPage *page_table, device const SplashLaneRows *layout,
     constant SplashAttentionParams &params, threadgroup float *reductions, threadgroup bfloat *normalized,
-    threadgroup float *maxima, uint3 group, uint thread_index, uint lane, uint simd_group) {
+    threadgroup float *maxima, uint3 group, uint thread_index, uint lane, uint simd_group,
+    float rms_epsilon = kRmsEpsilon) {
   static_assert(QHeads % KHeads == 0);
   static_assert(2 * RotaryPairs <= HeadDim, "the rotated pairs are dimensions of the head");
   constexpr uint QStride = Gated ? 2 * HeadDim : HeadDim;
@@ -58,9 +59,9 @@ inline void full_qkv_storage_phase(
 
   float element = float(source[thread_index]);
   const bfloat value = query ? bfloat(0.0f) : source[KWidth + thread_index];
-  const float inverse = rms_inverse_of_sums<HeadDim / 32>(element * element, HeadDim,
-                                                          reductions, thread_index, lane,
-                                                          simd_group);
+  const float inverse = rms_inverse_of_sums_eps<HeadDim / 32>(element * element, HeadDim, rms_epsilon,
+                                                              reductions, thread_index, lane,
+                                                              simd_group);
   normalized[thread_index] =
       bfloat(element * inverse * float(weight[thread_index]));
   threadgroup_barrier(mem_flags::mem_threadgroup);

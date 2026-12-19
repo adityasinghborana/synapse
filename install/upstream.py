@@ -1112,7 +1112,9 @@ def _validate_processor(config, family):
         "image_mean": [0.5, 0.5, 0.5],
         "image_std": [0.5, 0.5, 0.5],
     }
-    if family.image_format.name == "qwen":
+    # Qwen's and Muse Glimmer's patches are two temporal slices of a frame
+    # (Muse Glimmer's mmproj sums its patch embedding's two).
+    if family.image_format.name in ("qwen", "muse_glimmer"):
         expected["temporal_patch_size"] = 2
     elif "temporal_patch_size" in config:
         raise models.ModelError("unsupported vision preprocessing configuration")

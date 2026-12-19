@@ -290,9 +290,20 @@ def tokenizer_files(metadata):
         if not isinstance(merge, str) or len(parts := merge.split(" ")) != 2:
             raise ModelError("invalid GGUF BPE merge")
         pairs.append(tuple(parts))
+    # Splash never inserts BOS or EOS itself: the chat template places them.
+    # A GGUF that asks for automatic BOS is accepted when its chat template
+    # renders bos_token itself (Muse Glimmer's does), since the prompt then
+    # starts with BOS either way; automatic EOS is never accepted.
+    template_bos = "bos_token" in str(
+        metadata.values.get("tokenizer.chat_template", "")
+    )
     for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
-        if metadata.values.get(key, False) is not False:
-            raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
+        value = metadata.values.get(key, False)
+        if value is False:
+            continue
+        if key.endswith("add_bos_token") and value is True and template_bos:
+            continue
+        raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
     try:
         backend = Tokenizer(
             token_models.BPE(
@@ -583,6 +594,30 @@ INKLING2_LOOP_KEYS = {
 }
 
 
+def muse_glimmer_text_config(metadata, arch):
+    """Muse Glimmer 1.5's text_config derived from its GGUF header: dense FFN
+    width, sliding window, repeating 3:1 sliding/global layer types, RMS norm
+    epsilon, logit scale, softcap, RoPE base and EOS/EOT stop tokens."""
+    sliding = layer_pattern(metadata, arch, "attention.sliding_window_pattern")
+    eos = metadata.require("tokenizer.ggml.eos_token_id", int)
+    eot = metadata.require("tokenizer.ggml.eot_token_id", int)
+    return {
+        "intermediate_size": metadata.positive(arch + ".feed_forward_length"),
+        "sliding_window": metadata.positive(arch + ".attention.sliding_window"),
+        "layer_types": [
+            "sliding_attention" if slides else "full_attention" for slides in sliding
+        ],
+        "final_logit_softcapping": real(metadata, arch + ".final_logit_softcapping"),
+        "output_multiplier": real(metadata, arch + ".logit_scale"),
+        "rms_norm_eps": real(metadata, arch + ".attention.layer_norm_rms_epsilon"),
+        "rope_parameters": {
+            "rope_theta": real(metadata, arch + ".rope.freq_base"),
+            "rope_type": "default",
+        },
+        "eos_token_id": [eos, eot],
+    }
+
+
 def inkling2_text_config(metadata, arch):
     """What Inkling 2's text_config states beyond the sizes every
     architecture's does, by its release's keys, from its header of either
@@ -718,10 +753,50 @@ def inkling_vision_config(vision):
     return result
 
 
+def muse_glimmer_vision_config(vision):
+    """Muse Glimmer 1.5's vision_config (muse_glimmer_vision) as its
+    config.json states it, in transformers' names, from a muse-glimmer
+    projector's header: its sizes, its patches' side and merge, its square
+    position grid (the position table's rows; image_size is the grid's side
+    in pixels of merged tokens, as llama.cpp's converter writes it), the two
+    temporal slices its patch embedding takes (which the mmproj sums), its
+    exact GELU and its LayerNorms' epsilon as the shortest decimal of the
+    header's float32."""
+    fields = {
+        "num_hidden_layers": "block_count",
+        "hidden_size": "embedding_length",
+        "num_attention_heads": "attention.head_count",
+        "intermediate_size": "feed_forward_length",
+        "patch_size": "patch_size",
+    }
+    result = {
+        name: vision.positive("clip.vision." + key) for name, key in fields.items()
+    }
+    merge = vision.values.get("clip.vision.spatial_merge_size", 2)
+    positions = vision.extents.get("v.position_embd.weight")
+    if positions is None or len(positions) != 2:
+        raise ModelError("the muse-glimmer projector has no v.position_embd.weight")
+    side = round(positions[1] ** 0.5)
+    if side * side != positions[1]:
+        raise ModelError("invalid GGUF vision position grid")
+    result.update(
+        model_type="muse_glimmer_vision",
+        merge_size=merge,
+        pos_emb_height=side,
+        pos_emb_width=side,
+        patch_temporal=2,
+        hidden_act="gelu",
+        layer_norm_eps=real(vision, "clip.vision.attention.layer_norm_epsilon"),
+    )
+    return result
+
+
 def vision_config(vision):
     kind = projector_type(vision)
     if kind == "inkling2v":
         return inkling_vision_config(vision)
+    if kind in ("muse-glimmer", "muse-glimmer-1.5"):
+        return muse_glimmer_vision_config(vision)
     if kind != "qwen3vl_merger" or vision.require("clip.use_gelu", bool) is not True:
         raise ModelError("unsupported GGUF vision architecture")
     fields = {
@@ -760,6 +835,9 @@ def processor_config(vision):
     if config.get("model_type") == "inkling2_vision":
         patch, temporal = config["native_patch_size"], {}
         merge = config["adapter_merge_size"]
+    elif config.get("model_type") == "muse_glimmer_vision":
+        patch, merge = config["patch_size"], config["merge_size"]
+        temporal = {"temporal_patch_size": config["patch_temporal"]}
     else:
         patch, merge = config["patch_size"], config["spatial_merge_size"]
         temporal = {"temporal_patch_size": config["temporal_patch_size"]}
@@ -841,5 +919,8 @@ ARCHITECTURES = {
     ),
     "inkling2": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config
+    ),
+    "muse-glimmer": Architecture(
+        "muse_glimmer_text", moe=False, text_config=muse_glimmer_text_config
     ),
 }

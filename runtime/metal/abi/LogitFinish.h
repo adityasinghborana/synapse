@@ -20,6 +20,7 @@ struct LogitFinishParams {
   uint32_t vocabulary;
   uint32_t tokens;
   float softcap;
+  float scale;
 };
 
-static_assert(sizeof(LogitFinishParams) == 16, "logit finish parameters are 16 bytes on both sides");
+static_assert(sizeof(LogitFinishParams) == 20, "logit finish parameters are 20 bytes on both sides");

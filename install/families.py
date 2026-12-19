@@ -26,8 +26,8 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
+from server.images import INKLING_IMAGES, MUSE_GLIMMER_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
 
@@ -56,6 +56,8 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What Muse Glimmer 1.5's GGUF release states (general.sampling.temp, top_p, top_k).
+MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 
 
 @dataclass(frozen=True)
@@ -203,6 +205,20 @@ FAMILIES = (
         INKLING2_SAMPLING,
         image_format=INKLING_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0"),
+        text_fallback=True,
+    ),
+    ModelFamily(
+        "Muse-Glimmer-1.5",
+        "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        MUSE_GLIMMER,
+        MUSE_GLIMMER_SAMPLING,
+        # Its perception encoder, from a muse-glimmer mmproj alone
+        # (model/MuseGlimmerVision.hpp): 14-pixel patches, the mmproj's
+        # weights BF16, F32 or F16, or Q8_0 matrices beside them.
+        image_format=MUSE_GLIMMER_IMAGES,
+        projectors=("BF16", "F32", "F16", "Q8_0"),
+        # An MLX checkpoint's tower the engine does not load (it takes the
+        # mmproj's alone): such a source serves text, with the refusal noted.
         text_fallback=True,
     ),
 )

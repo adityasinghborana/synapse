@@ -14,11 +14,12 @@
 
 namespace splash::ops {
 
-// A head's finish by its values: softcap c (0: none) and the `tokens`
-// tokens the head projects, of the vocabulary rows it computes.
+// A head's finish by its values: softcap c (0: none), the `tokens` tokens the
+// head projects, of the vocabulary rows it computes, and a logit multiplier.
 struct LogitFinishValues final {
   float softcap = 0.0f;
   uint32_t tokens = 0;
+  float scale = 1.0f;
 };
 
 struct LogitFinish final {

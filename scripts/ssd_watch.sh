@@ -2,7 +2,7 @@
 # Watches SSD read traffic during decode. Prints rolling stats every 2s and
 # exits on Ctrl-C with totals, so you can pair the number with tok/s.
 #
-# Usage: ./scripts/ssd_watch.sh [interval_seconds]
+# Usage: scripts/ssd_watch.sh [interval_seconds]
 set -u
 INTERVAL="${1:-2}"
 DISK="${DISK:-disk0}"

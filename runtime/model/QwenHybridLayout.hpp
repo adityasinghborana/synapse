@@ -127,6 +127,11 @@ struct QwenTargetDimensions {
   // selector_softcap_mode after_correction).
   float logitSoftcap = 0.0F;
   uint32_t vocabularyTokens = 0;
+  bool unweightedEmbeddingNorm = false;
+  double rmsEpsilon = SPLASH_RMS_EPSILON;
+  double postNormEpsilon = 0.0;
+  float logitScale = 1.0F;
+  bool draftUsesTargetSoftcap = true;
   // How its DFlash2 drafts read it, as their producer captured it. At each
   // target layer id they read (DFlashDraftLayout::targetLayers), the rows
   // that layer writes; with draftReadsLayerInputs, the rows passed into that
@@ -215,10 +220,15 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr uint32_t tokens() const noexcept {
     return vocabularyTokens ? vocabularyTokens : vocabularySize;
   }
-  [[nodiscard]] constexpr ops::LogitFinishValues logitFinish() const noexcept { return {logitSoftcap, tokens()}; }
-  // Whether its head's finish changes its logits (a softcap, or padding).
+  [[nodiscard]] constexpr ops::LogitFinishValues logitFinish() const noexcept {
+    return {logitSoftcap, tokens(), logitScale};
+  }
+  [[nodiscard]] constexpr ops::LogitFinishValues draftLogitFinish() const noexcept {
+    return draftUsesTargetSoftcap ? logitFinish() : ops::LogitFinishValues{0.0F, tokens(), 1.0F};
+  }
+  // Whether its head's finish changes its logits (a softcap, scale, or padding).
   [[nodiscard]] constexpr bool finishesLogits() const noexcept {
-    return logitSoftcap != 0.0F || tokens() != vocabularySize;
+    return logitSoftcap != 0.0F || logitScale != 1.0F || tokens() != vocabularySize;
   }
   // The target layer ids its drafts may read: its layers, and its head's
   // with draftReadsLayerInputs; with draftReadsNextMix all but its last,

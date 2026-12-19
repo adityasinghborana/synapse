@@ -18,6 +18,15 @@ struct LayerNormParams {
 static_assert(sizeof(LayerNormParams) == 8,
               "LayerNorm parameters are 8 bytes on both sides");
 
+// Rows of `width` values normalized over their RMS plus `epsilon`.
+struct RmsNormEpsParams {
+  uint32_t width;
+  float epsilon;
+};
+
+static_assert(sizeof(RmsNormEpsParams) == 8,
+              "RMS norm epsilon parameters are 8 bytes on both sides");
+
 // A producer's RMS norm epilogue (kernels/common/rms_norm_epilogue.h,
 // ops::RmsNormEpilogue): a dispatch of `tiles` output tiles, each storing
 // some columns of every one of `rows` bf16 rows of `width` values (a

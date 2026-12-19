@@ -8,7 +8,7 @@
 # BEFORE RUNNING: stop any splash generation (the probe steals GPU time
 # from a running workload and vice versa). Plugged-in power recommended.
 #
-# Usage: ./scripts/bw_probe.sh [reps]
+# Usage: scripts/bw_probe.sh [reps]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

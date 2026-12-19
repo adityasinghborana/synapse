@@ -1,6 +1,7 @@
 #include "model/QwenTarget.hpp"
 
 #include "model/Flint.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/WeightStore.hpp"
@@ -322,8 +323,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   if (!blocks.empty() && blocks.size() != step.sequences.size())
     throw std::invalid_argument("Qwen attention blocks do not match its sequences");
   // A layer that outputs its read rows alone adds its output to their
-  // residual rows, which it gathers.
-  if (!step.readRows.empty() && !output.residual)
+  // residual rows, which it gathers unless post-norm runs outside.
+  if (!step.readRows.empty() && !output.residual && geometry_.postNormEpsilon == 0.0F)
     throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
@@ -388,7 +389,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   // The read rows' residual rows, gathered into the normalized rows the
   // input projection has read.
   metal::MetalBuffer residual = std::move(output.residual);
-  if (lastRows) {
+  if (lastRows && residual) {
     for (uint32_t row = 0; row < step.readRows.size(); ++row)
       ops::RowCopy::add(step.graph, residual, {step.readRows[row], geometry_.hiddenSize, 0}, b.normalized,
                         {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);
@@ -441,8 +442,9 @@ void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear
                                    const ops::NormWeights &finalNorm, metal::MetalBuffer hidden,
                                    metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
                                    ops::LinearScratch scratch) const {
-  const ops::PreparedInput normalized = ops::Normalization::addRms(
-      graph, std::move(hidden), finalNorm, finalHidden, geometry_.hiddenSize, rows, scratch, headInput(linear, rows));
+  const ops::PreparedInput normalized =
+      ops::Normalization::addRms(graph, std::move(hidden), finalNorm, finalHidden, geometry_.hiddenSize, rows,
+                                 scratch, headInput(linear, rows), geometry_.rmsEpsilon);
   addHead(graph, linear, std::move(finalHidden), std::move(logits), rows, scratch, normalized);
 }
 
@@ -545,7 +547,11 @@ private:
   // The shared prefill's layer loop runs the family's (QwenTarget::addPrefillLayers).
   friend class QwenTarget;
 
-  void addPrefillBegin(PrefillStep &) const {}
+  void addPrefillBegin(PrefillStep &step) const {
+    if (geometry_.unweightedEmbeddingNorm)
+      ops::Normalization::addUnweightedRms(step.graph, step.buffers.hidden[0], step.buffers.hidden[0],
+                                           geometry_.hiddenSize, step.rows, geometry_.rmsEpsilon);
+  }
   [[nodiscard]] bool attends(uint32_t index) const {
     return std::holds_alternative<QwenAttentionWeights>(weights_.layers[index].mixer);
   }
@@ -557,6 +563,35 @@ private:
     const QwenTargetPrefillBuffers &b = step.buffers;
     const metal::MetalBuffer input = b.hidden[index & 1];
     planOutputRows(step, index);
+    if constexpr (std::is_same_v<Layer, MuseGlimmerLayerWeights>) {
+      const auto &mixer = std::get<QwenAttentionWeights>(layer.mixer);
+      const ops::PreparedInput attnNormalized = ops::Normalization::addRms(
+          step.graph, input, layer.inputNorm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch,
+          linear(step).plan(mixer.inputProjection, step.rows).input(), geometry_.rmsEpsilon);
+      addPrefillMixer(step, mixer, attnNormalized, {b.attentionOutput, {}});
+      const uint32_t rows = step.outputRows();
+      const bool lastRows = !step.readRows.empty();
+      if (lastRows) {
+        for (uint32_t row = 0; row < step.readRows.size(); ++row)
+          ops::RowCopy::add(step.graph, input, {step.readRows[row], geometry_.hiddenSize, 0}, b.normalized,
+                            {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);
+        ops::Normalization::addPostResidualRms(step.graph, b.attentionOutput, layer.postAttentionNorm, b.normalized,
+                                               input, geometry_.hiddenSize, rows, geometry_.postNormEpsilon);
+      } else {
+        ops::Normalization::addPostResidualRms(step.graph, b.attentionOutput, layer.postAttentionNorm, input, input,
+                                               geometry_.hiddenSize, rows, geometry_.postNormEpsilon);
+      }
+      const ops::SwiGluProjections ffn = *denseFfn(layer);
+      const ops::PreparedInput ffnNormalized = ops::Normalization::addRms(
+          step.graph, input, layer.ffnNorm, b.normalized, geometry_.hiddenSize, rows, b.linearScratch,
+          linear(step).swiGluInput(ffn, rows, step.rows), geometry_.rmsEpsilon);
+      linear(step).addSwiGlu(step.graph, ffn, b.ffn(), input, b.attentionOutput, rows, step.rows, ffnNormalized,
+                             ops::LinearEpilogue::None);
+      const metal::MetalBuffer output = lastRows ? input : b.hidden[(index & 1) ^ 1];
+      ops::Normalization::addPostResidualRms(step.graph, b.attentionOutput, layer.postFfnNorm, input, output,
+                                             geometry_.hiddenSize, rows, geometry_.postNormEpsilon);
+      return;
+    }
     const metal::MetalBuffer residual = std::visit(
         [&](const auto &mixer) {
           const ops::PreparedInput normalized = ops::Normalization::addRms(
@@ -590,11 +625,13 @@ private:
   // dense FFN, or a MoE's routing, whose routed work addPrefillExperts adds.
   void addPrefillFfn(PrefillStep &step, uint32_t index, const Layer &layer, metal::MetalBuffer residual,
                      metal::MetalBuffer output) const {
-    if (const std::optional<ops::SwiGluProjections> dense = denseFfn(layer))
-      addPrefillDenseFfn(step, index, layer.postAttentionNorm, *dense, std::move(residual), std::move(output));
-    else
+    if (const std::optional<ops::SwiGluProjections> dense = denseFfn(layer)) {
+      if constexpr (!std::is_same_v<Layer, MuseGlimmerLayerWeights>)
+        addPrefillDenseFfn(step, index, layer.postAttentionNorm, *dense, std::move(residual), std::move(output));
+    } else {
       addPrefillMoeRouting(step, layer.postAttentionNorm, *qwenMoeBlock(layer), std::move(residual),
                            std::move(output));
+    }
   }
   const QwenTargetWeights<Layout, Layer> &weights_;
 };
@@ -613,6 +650,8 @@ template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &, cons
 template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_6MoeWeights &, const QwenTargetGeometry &,
                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
 template std::unique_ptr<QwenTarget> makeQwenTarget(const FlintWeights &, const QwenTargetGeometry &,
+                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
+template std::unique_ptr<QwenTarget> makeQwenTarget(const MuseGlimmerWeights &, const QwenTargetGeometry &,
                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
 
 } // namespace splash::model

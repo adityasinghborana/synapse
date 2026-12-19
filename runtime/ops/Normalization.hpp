@@ -82,7 +82,13 @@ public:
                               const NormWeights &weight, metal::MetalBuffer output,
                               uint32_t width, uint32_t rows,
                               LinearScratch scratch = {},
-                              LinearInput layout = LinearInput::Plain);
+                              LinearInput layout = LinearInput::Plain,
+                              float epsilon = static_cast<float>(SPLASH_RMS_EPSILON));
+  static void addUnweightedRms(metal::CommandGraph &graph, metal::MetalBuffer input, metal::MetalBuffer output,
+                               uint32_t width, uint32_t rows, float epsilon = static_cast<float>(SPLASH_RMS_EPSILON));
+  static void addPostResidualRms(metal::CommandGraph &graph, metal::MetalBuffer input, const NormWeights &weight,
+                                 metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t width,
+                                 uint32_t rows, float epsilon);
 };
 
 } // namespace splash::ops

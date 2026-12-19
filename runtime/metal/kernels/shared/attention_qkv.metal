@@ -13,7 +13,7 @@
 // token-major values for the selected blocks' readers); HeadDim, RotaryPairs
 // and Gated: full_qkv_storage_phase's. A sequence's page table is its binding
 // among the eight (SPLASH_LANE_BINDING).
-#define ATTENTION_QKV(Name, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, ValuesTokenMajor)     \
+#define ATTENTION_QKV_EPS(Name, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, ValuesTokenMajor, RmsEps) \
   kernel void Name(                                                                                          \
       device const bfloat *qkv [[buffer(0)]],                                                                \
       device const W *q_norm [[buffer(1)]],                                                                  \
@@ -37,11 +37,13 @@
     full_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, ValuesTokenMajor>(  \
         qkv, q_norm, k_norm, rope_cos, rope_sin, queries,                                                    \
         SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), layout, params,     \
-        reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
+        reductions, normalized, maxima, group, thread_index, lane, simd_group, RmsEps);                      \
   }
+#define ATTENTION_QKV(Name, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, ValuesTokenMajor)     \
+  ATTENTION_QKV_EPS(Name, QHeads, KHeads, HeadDim, RotaryPairs, Gated, W, CacheElement, ValuesTokenMajor, kRmsEpsilon)
 
 // A layer without RoPE (NoPE) binds no tables.
-#define ATTENTION_QKV_NOPE(Name, QHeads, KHeads, HeadDim, Gated, W, CacheElement, ValuesTokenMajor)            \
+#define ATTENTION_QKV_NOPE_EPS(Name, QHeads, KHeads, HeadDim, Gated, W, CacheElement, ValuesTokenMajor, RmsEps) \
   kernel void Name(                                                                                          \
       device const bfloat *qkv [[buffer(0)]],                                                                \
       device const W *q_norm [[buffer(1)]],                                                                  \
@@ -63,8 +65,10 @@
     full_qkv_storage_phase<QHeads, KHeads, HeadDim, 0, Gated, W, CacheElement, ValuesTokenMajor>(            \
         qkv, q_norm, k_norm, nullptr, nullptr, queries,                                                      \
         SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), layout, params,     \
-        reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
+        reductions, normalized, maxima, group, thread_index, lane, simd_group, RmsEps);                      \
   }
+#define ATTENTION_QKV_NOPE(Name, QHeads, KHeads, HeadDim, Gated, W, CacheElement, ValuesTokenMajor)            \
+  ATTENTION_QKV_NOPE_EPS(Name, QHeads, KHeads, HeadDim, Gated, W, CacheElement, ValuesTokenMajor, kRmsEpsilon)
 // Each geometry's instances for its pages' formats and the norm types its
 // families load: bf16 (an MLX target's) and F32, or F32 alone for the Qwen4
 // families' (_kv2_g12_vt and _kv2_g8_vt, whose pages hold token-major values) and
@@ -90,6 +94,14 @@ ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv4_g8_d128_f32, 32, 4, 128, 64, false, float, false)
 ATTENTION_QKV_NOPE(attention_q8_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, int8_t, false)
 ATTENTION_QKV_NOPE(attention_bf16_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, bfloat, false)
+// Two KV heads of 128 dimensions with an output gate and 1e-5 RMS norm
+// (Muse Glimmer 1.5), whole heads rotated (64 pairs) or unrotated.
+ATTENTION_QKV_EPS(attention_q8_qkv_kv2_g16_d128_f32, 32, 2, 128, 64, true, float, int8_t, false, 1e-5f)
+ATTENTION_QKV_EPS(attention_bf16_qkv_kv2_g16_d128_f32, 32, 2, 128, 64, true, float, bfloat, false, 1e-5f)
+ATTENTION_QKV_NOPE_EPS(attention_q8_qkv_kv2_g16_d128_nope_f32, 32, 2, 128, true, float, int8_t, false, 1e-5f)
+ATTENTION_QKV_NOPE_EPS(attention_bf16_qkv_kv2_g16_d128_nope_f32, 32, 2, 128, true, float, bfloat, false, 1e-5f)
 #undef ATTENTION_QKV_FORMATS
 #undef ATTENTION_QKV_NOPE
+#undef ATTENTION_QKV_NOPE_EPS
 #undef ATTENTION_QKV
+#undef ATTENTION_QKV_EPS

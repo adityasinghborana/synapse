@@ -360,6 +360,9 @@ struct Runtime::Impl {
   struct ImageState final {
     ImageSpan span;
     std::shared_ptr<ImageRows> rows;
+    // Its rows rotate at their own positions, as text (Muse Glimmer's text
+    // model), rather than by Qwen3.5's M-RoPE (ropePosition).
+    bool textPositions = false;
   };
 
   struct Request final {
@@ -840,7 +843,7 @@ struct Runtime::Impl {
         draftHead(withoutLora(targetModel->vocabularyProjection())),
         draftModel(value.model.draft, value.backend, operators,
                    targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
-                   geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
+                   geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
@@ -982,7 +985,9 @@ struct Runtime::Impl {
 
   // Qwen3.5 M-RoPE: text rows advance one counter shared by all three axes;
   // an image's rows spread over (t, h, w) from the counter at the image start
-  // and the counter then advances by max(merged height, merged width).
+  // and the counter then advances by max(merged height, merged width). An
+  // image whose rows take text positions (ImageState::textPositions) is text
+  // to it: each row at its own position on every axis.
   static std::array<uint32_t, 3> ropePosition(const Request &entry,
                                               uint64_t logical) {
     int64_t delta = 0;
@@ -990,6 +995,8 @@ struct Runtime::Impl {
       const ImageSpan &span = image.span;
       if (logical < span.offset)
         break;
+      if (image.textPositions)
+        continue;
       const uint32_t mergedHeight = span.gridHeight / 2;
       const uint32_t mergedWidth = span.gridWidth / 2;
       const uint32_t start =
@@ -1236,7 +1243,7 @@ struct Runtime::Impl {
     uint32_t encodePatches = 0;
     for (const ImageSpan &span : request.images) {
       if (span.end() <= request.restoredTokens) {
-        staged.push_back({span, nullptr});
+        staged.push_back({span, nullptr, false});
         continue;
       }
       // The engine refuses such a request before it starts (Engine::admit).
@@ -1256,7 +1263,7 @@ struct Runtime::Impl {
       }
       if (!rows->encoded)
         encodePatches = std::max(encodePatches, span.gridHeight * span.gridWidth);
-      staged.push_back({span, std::move(rows)});
+      staged.push_back({span, std::move(rows), false});
     }
     const uint64_t encoderBytes =
         encodePatches && !(vision && vision->maximumPatches() >= encodePatches)
@@ -1292,6 +1299,10 @@ struct Runtime::Impl {
     if (encoder)
       vision = std::move(encoder);
     counters.imageEmbeddingReuses += shared.size();
+    // A Muse Glimmer image's rows rotate as text does.
+    const bool textPositions = model.vision.tensors.layout.tower == ops::VisionTower::MuseGlimmer;
+    for (ImageState &image : staged)
+      image.textPositions = textPositions;
     images = std::move(staged);
     return admission;
   }
@@ -5393,6 +5404,7 @@ ModelTelemetry Runtime::telemetry() const noexcept {
 std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
   return std::visit(
       [](const auto &weights) {
+        if (weights.layout.postNormEpsilon != 0.0F) return std::vector<ops::SwiGluProjections>{};
         std::vector<ops::SwiGluProjections> layers;
         for (const auto &layer : weights.layers) {
           const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);

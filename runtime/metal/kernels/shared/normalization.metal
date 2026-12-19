@@ -46,25 +46,25 @@ inline float add_squares(thread const bfloat (&x)[kNormColumns], float sum) {
 inline float rms_inverse_of(thread const bfloat (&first)[kNormColumns],
                             device const bfloat *row, uint width,
                             threadgroup float *reductions, uint tid, uint lane,
-                            uint sg) {
+                            uint sg, float epsilon = kRmsEpsilon) {
   float sum = add_squares(first, 0.0f);
   for (uint begin = kNormChunk; begin < width; begin += kNormChunk) {
     bfloat x[kNormColumns];
     load_norm_chunk(row, width, begin, tid, x);
     sum = add_squares(x, sum);
   }
-  return rms_inverse_of_sums(sum, width, reductions, tid, lane, sg);
+  return rms_inverse_of_sums_eps(sum, width, epsilon, reductions, tid, lane, sg);
 }
 
 template <class W>
 inline void norm_rms_row(device const bfloat *input, device const W *weight,
-                         device bfloat *output, uint width, uint row,
+                         device bfloat *output, uint width, float epsilon, uint row,
                          uint thread_index, uint lane, uint simd_group,
                          threadgroup float *reductions) {
 #pragma clang fp reassociate(off)
   if (width <= kNormStreamingWidth) {
     const float inverse = rms_inverse(input + row * width, width, reductions,
-                                      thread_index, lane, simd_group);
+                                      thread_index, lane, simd_group, epsilon);
     for (uint column = thread_index; column < width; column += kNormThreads)
       output[row * width + column] =
           bfloat((float(input[row * width + column]) * inverse) * float(weight[column]));
@@ -76,7 +76,7 @@ inline void norm_rms_row(device const bfloat *input, device const W *weight,
   load_norm_chunk(row_input, width, 0, thread_index, x);
   load_norm_chunk(weight, width, 0, thread_index, w);
   const float inverse_rms = rms_inverse_of(x, row_input, width, reductions,
-                                           thread_index, lane, simd_group);
+                                           thread_index, lane, simd_group, epsilon);
   for (uint begin = 0; begin < width; begin += kNormChunk) {
     if (begin) {
       load_norm_chunk(row_input, width, begin, thread_index, x);
@@ -97,11 +97,95 @@ inline void norm_rms_row(device const bfloat *input, device const W *weight,
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
       uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float reductions[8]; \
-    norm_rms_row(input, weight, output, width, row, tid, lane, sg, reductions); \
+    norm_rms_row(input, weight, output, width, kRmsEpsilon, row, tid, lane, sg, reductions); \
   }
 NORM_RMS(norm_rms, bfloat)
 NORM_RMS(norm_rms_f32, float)
 #undef NORM_RMS
+
+#define NORM_RMS_EPS(Name, W) \
+  kernel void Name(device const bfloat *input [[buffer(0)]], \
+      device const W *weight [[buffer(1)]], device bfloat *output [[buffer(2)]], \
+      constant RmsNormEpsParams &params [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
+      uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
+      uint sg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup float reductions[8]; \
+    norm_rms_row(input, weight, output, params.width, params.epsilon, row, tid, lane, sg, reductions); \
+  }
+NORM_RMS_EPS(norm_rms_eps, bfloat)
+NORM_RMS_EPS(norm_rms_eps_f32, float)
+#undef NORM_RMS_EPS
+
+kernel void norm_rms_unweighted_eps(device const bfloat *input [[buffer(0)]],
+                                    device bfloat *output [[buffer(1)]],
+                                    constant RmsNormEpsParams &params [[buffer(2)]],
+                                    uint row [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp reassociate(off)
+  threadgroup float reductions[8];
+  device const bfloat *row_input = input + row * params.width;
+  device bfloat *row_output = output + row * params.width;
+  if (params.width <= kNormStreamingWidth) {
+    const float inverse = rms_inverse(row_input, params.width, reductions, tid, lane, sg, params.epsilon);
+    for (uint column = tid; column < params.width; column += kNormThreads)
+      row_output[column] = bfloat(float(row_input[column]) * inverse);
+    return;
+  }
+  bfloat x[kNormColumns];
+  load_norm_chunk(row_input, params.width, 0, tid, x);
+  const float inverse = rms_inverse_of(x, row_input, params.width, reductions, tid, lane, sg, params.epsilon);
+  for (uint begin = 0; begin < params.width; begin += kNormChunk) {
+    if (begin) load_norm_chunk(row_input, params.width, begin, tid, x);
+    for (uint i = 0; i < kNormColumns; ++i) {
+      const uint column = begin + tid + kNormThreads * i;
+      if (column < params.width) row_output[column] = bfloat(float(x[i]) * inverse);
+    }
+  }
+}
+
+kernel void norm_rms_residual_eps_f32(device const bfloat *input [[buffer(0)]],
+                                      device const float *weight [[buffer(1)]],
+                                      device const bfloat *residual [[buffer(2)]],
+                                      device bfloat *output [[buffer(3)]],
+                                      constant RmsNormEpsParams &params [[buffer(4)]],
+                                      uint row [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp reassociate(off)
+  threadgroup float reductions[8];
+  device const bfloat *row_input = input + row * params.width;
+  device const bfloat *row_residual = residual + row * params.width;
+  device bfloat *row_output = output + row * params.width;
+  if (params.width <= kNormStreamingWidth) {
+    const float inverse = rms_inverse(row_input, params.width, reductions, tid, lane, sg, params.epsilon);
+    for (uint column = tid; column < params.width; column += kNormThreads)
+      row_output[column] =
+          bfloat(float(row_residual[column]) + (float(row_input[column]) * inverse) * weight[column]);
+    return;
+  }
+  bfloat x[kNormColumns];
+  bfloat r[kNormColumns];
+  float w[kNormColumns];
+  load_norm_chunk(row_input, params.width, 0, tid, x);
+  load_norm_chunk(weight, params.width, 0, tid, w);
+  load_norm_chunk(row_residual, params.width, 0, tid, r);
+  const float inverse = rms_inverse_of(x, row_input, params.width, reductions, tid, lane, sg, params.epsilon);
+  for (uint begin = 0; begin < params.width; begin += kNormChunk) {
+    if (begin) {
+      load_norm_chunk(row_input, params.width, begin, tid, x);
+      load_norm_chunk(weight, params.width, begin, tid, w);
+      load_norm_chunk(row_residual, params.width, begin, tid, r);
+    }
+    for (uint i = 0; i < kNormColumns; ++i) {
+      const uint column = begin + tid + kNormThreads * i;
+      if (column < params.width)
+        row_output[column] = bfloat(float(r[i]) + (float(x[i]) * inverse) * w[i]);
+    }
+  }
+}
 
 // LayerNorm with bias of an fp32 row, a tower's residual stream
 // (ops/Normalization.hpp, addLayer): fp32 mean and variance over the row,
@@ -229,12 +313,12 @@ NORM_RMS_STAGED(norm_rms_staged_f32, packed_float4)
 template <class Table, class W>
 inline void norm_rms_table(device const bfloat *input, device const W *weight,
                            device bfloat *output, device bfloat *table, device float *sums,
-                           uint width, uint row, uint tid, uint lane, uint sg,
+                           uint width, float epsilon, uint row, uint tid, uint lane, uint sg,
                            threadgroup float *reductions) {
 #pragma clang fp reassociate(off)
   if (width <= kNormStreamingWidth) {
     device const bfloat *row_input = input + row * width;
-    const float inverse = rms_inverse(row_input, width, reductions, tid, lane, sg);
+    const float inverse = rms_inverse(row_input, width, reductions, tid, lane, sg, epsilon);
     for (uint g = sg; g < width / 64; g += 8) {
       const uint k = g * 64 + lane * 2;
       const bfloat a = bfloat((float(row_input[k]) * inverse) * float(weight[k]));
@@ -261,7 +345,7 @@ inline void norm_rms_table(device const bfloat *input, device const W *weight,
     }
   };
   load_spans(0);
-  const float inverse = rms_inverse_of(x, row_input, width, reductions, tid, lane, sg);
+  const float inverse = rms_inverse_of(x, row_input, width, reductions, tid, lane, sg, epsilon);
   for (uint begin = 0; begin < width; begin += kNormChunk) {
     if (begin)
       load_spans(begin);
@@ -287,10 +371,21 @@ inline void norm_rms_table(device const bfloat *input, device const W *weight,
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
       uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float reductions[8]; \
-    norm_rms_table<Table>(input, weight, output, table, sums, width, row, tid, lane, sg, reductions); \
+    norm_rms_table<Table>(input, weight, output, table, sums, width, kRmsEpsilon, row, tid, lane, sg, reductions); \
   }
 // Table16 feeds the register-tile projections, from a GGUF target's F32 norms and from an MLX target's and the
 // draft's bf16 norms.
 NORM_RMS_TABLE(norm_rms_table16_decode, gguf_sg::Table16, bfloat)
 NORM_RMS_TABLE(norm_rms_table16_decode_f32, gguf_sg::Table16, float)
 #undef NORM_RMS_TABLE
+
+kernel void norm_rms_eps_table16_decode_f32(device const bfloat *input [[buffer(0)]],
+    device const float *weight [[buffer(1)]], device bfloat *output [[buffer(2)]],
+    device bfloat *table [[buffer(3)]], device float *sums [[buffer(4)]],
+    constant RmsNormEpsParams &params [[buffer(5)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float reductions[8];
+  norm_rms_table<gguf_sg::Table16>(input, weight, output, table, sums, params.width, params.epsilon, row, tid, lane,
+                                   sg, reductions);
+}

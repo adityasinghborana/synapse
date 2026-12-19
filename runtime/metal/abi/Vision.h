@@ -14,6 +14,15 @@
 // The base of Inkling 2's axial RoPE, transformers' default, which a
 // config states only as rope_parameters.rope_theta.
 #define SPLASH_INKLING_VISION_ROPE_THETA 10000.0
+// Muse Glimmer 1.5's tower: its LayerNorms' epsilon (layer_norm_eps), the base
+// of its 2D RoPE (rope_parameters.rope_theta), the side of its attention
+// windows in patches (pos_emb_height), and the epsilon of the weightless RMS
+// norm its embeddings take before the text model (perception_emb_norm, the
+// text model's rms_norm_eps).
+#define SPLASH_MUSE_VISION_NORM_EPSILON 1e-5
+#define SPLASH_MUSE_VISION_ROPE_THETA 10000.0
+#define SPLASH_MUSE_VISION_WINDOW 32u
+#define SPLASH_MUSE_EMBEDDING_NORM_EPSILON 1e-5
 
 struct VisionGridParams {
   uint32_t grid_height;
@@ -43,3 +52,18 @@ struct VisionQkvParams {
 
 static_assert(sizeof(VisionQkvParams) == 8,
               "Vision QKV parameters are 8 bytes on both sides");
+
+// Muse Glimmer's grid and the rows of its per-head query, key and value
+// planes, which run past its tokens so that a window's whole key tiles stay
+// inside them (ops::MuseGlimmerVision): the residual stream holds its patches
+// in window order, each 32x32-patch window's row-major after the windows
+// before it.
+struct MuseVisionParams {
+  uint32_t grid_height;
+  uint32_t grid_width;
+  uint32_t tokens;
+  uint32_t plane_rows;
+};
+
+static_assert(sizeof(MuseVisionParams) == 16,
+              "Muse vision parameters are 16 bytes on both sides");

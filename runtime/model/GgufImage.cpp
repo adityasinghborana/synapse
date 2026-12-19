@@ -258,6 +258,37 @@ public:
     image_.repack(std::move(repack));
   }
 
+  // Interleaves [heads * headDim, columns] rows of `firstName` and
+  // `secondName` head-by-head into a [2 * heads * headDim, columns] projection.
+  void quantizedInterleavedHeads(const std::string &firstName, const std::string &secondName,
+                                 uint32_t heads, uint32_t headDim, uint64_t columns) {
+    const GgufTensor *first = find(firstName, quantizedType);
+    const GgufTensor *second = find(secondName, quantizedType);
+    if (!first || !second) return;
+    const uint64_t rows = uint64_t{heads} * headDim;
+    if (first->rows() != rows || first->columns() != columns)
+      throw GgufError("unexpected shape for " + firstName);
+    if (second->rows() != rows || second->columns() != columns)
+      throw GgufError("unexpected shape for " + secondName);
+    const TensorRows firstRows = planeRows(*first, rows, columns);
+    const TensorRows secondRows = planeRows(*second, rows, columns);
+    const uint32_t format = gguf_format_of(firstRows.type);
+    if (format != gguf_format_of(secondRows.type))
+      throw GgufError("interleaved head projections differ in storage format: " + firstName + ", " + secondName);
+    Repack repack = image_.planes(format, 2 * rows, columns, firstName);
+    for (uint32_t head = 0; head < heads; ++head) {
+      TensorRows a = firstRows;
+      a.first = uint64_t{head} * headDim;
+      a.rows = headDim;
+      repack.sources.push_back(std::move(a));
+      TensorRows b = secondRows;
+      b.first = uint64_t{head} * headDim;
+      b.rows = headDim;
+      repack.sources.push_back(std::move(b));
+    }
+    image_.repack(std::move(repack));
+  }
+
   // The format of a routed experts' tensor [N, K] and its rows (planeRows),
   // throwing unless they are whole plane tiles: of BF16 or F16 values that are
   // exactly MXFP8's (a release's MXFP8 experts that Unsloth's UD-Q8_K_XL widens
@@ -869,13 +900,61 @@ struct FlintGguf final {
                      std::vector<Image> &) {}
 };
 
+// Muse Glimmer 1.5's GGUFs (muse-glimmer): 52 dense layers with a 3:1
+// sliding-window / unrotated global pattern, separate attn_gate packed
+// head-interleaved after attn_q, post_attention_norm and post_ffw_norm, and a
+// scaled softcapped head.
+struct MuseGlimmerGguf final {
+  static constexpr std::string_view architecture = "muse-glimmer";
+
+  template <class Expect, class ExpectFloat, class ExpectArray>
+  static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &expectArray,
+                       const QwenTargetDimensions &g) {
+    expect("attention.sliding_window", g.slidingWindow);
+    expectFloat("rope.freq_base_swa", g.rotaryTheta);
+    expectFloat("final_logit_softcapping", g.logitSoftcap);
+    expectFloat("logit_scale", g.logitScale);
+    const auto pattern = [&g](uint64_t mask) {
+      return [&g, mask](std::span<const double> values) {
+        bool matches = values.size() == g.layers;
+        for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+          matches = values[layer] == double(layer < 64 && (mask >> layer & 1));
+        return matches;
+      };
+    };
+    expectArray("attention.sliding_window_pattern", pattern(g.slidingLayers));
+  }
+
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const std::string p = prefix(index);
+    b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+    b.quantizedInterleavedHeads(p + "attn_q.weight", p + "attn_gate.weight",
+                                g.attentionQueryHeads, g.attentionHeadDimension, g.hiddenSize);
+    const uint64_t kvRows = uint64_t{g.attentionKvHeads} * g.attentionHeadDimension;
+    b.quantized(p + "attn_k.weight", kvRows, g.hiddenSize);
+    b.quantized(p + "attn_v.weight", kvRows, g.hiddenSize);
+    b.floatNorm(p + "attn_q_norm.weight", g.attentionHeadDimension);
+    b.floatNorm(p + "attn_k_norm.weight", g.attentionHeadDimension);
+    b.quantized(p + "attn_output.weight", g.hiddenSize, g.attentionWidth);
+    b.floatNorm(p + "post_attention_norm.weight", g.hiddenSize);
+    b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
+    ffnImage(b, g, p, index);
+    b.floatNorm(p + "post_ffw_norm.weight", g.hiddenSize);
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
+  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &,
+                     std::vector<Image> &) {}
+};
+
 // Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
-// architecture's (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's
-// (HybridGguf). Another architecture is refused, so a layout without a family
-// here fails by name rather than planning as the hybrid.
+// architecture's (Qwen4ExpGguf), Flint's (FlintGguf), Muse Glimmer's
+// (MuseGlimmerGguf) or the Qwen3.5 hybrid's (HybridGguf). Another architecture
+// is refused, so a layout without a family here fails by name rather than
+// planning as the hybrid.
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});
+  if (architecture == MuseGlimmerGguf::architecture) return use(MuseGlimmerGguf{});
   if (std::ranges::find(HybridGguf::architectures, architecture) == HybridGguf::architectures.end())
     throw GgufError("no GGUF family plans architecture " + std::string(architecture));
   return use(HybridGguf{});
@@ -1276,7 +1355,7 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
       metadata.unsignedValue(arch + ".rope.dimension_count"))
     expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
   expectFloat("rope.freq_base", geometry.rotaryTheta);
-  expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
+  expectFloat("attention.layer_norm_rms_epsilon", geometry.rmsEpsilon);
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
   if (geometry.gdnLayerCount()) {

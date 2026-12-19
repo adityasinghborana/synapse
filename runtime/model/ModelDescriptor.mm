@@ -489,6 +489,45 @@ void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSou
     if (text[@(key)]) requireBooleans(text, "text config", {{key, false}});
 }
 
+// Muse Glimmer 1.5's text configuration: dense 52 layers with 3:1 sliding
+// window (2048) / unrotated global attention, scaled softcapped logits,
+// 1e-5 pre-norms and 1e-8 post-norms.
+void validateTextConfig(NSDictionary *text, const MuseGlimmerLayout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  requireNumbers(text, name, "text config",
+                 {{"intermediate_size", target.intermediateSize},
+                  {"sliding_window", target.slidingWindow},
+                  {"final_logit_softcapping", target.logitSoftcap},
+                  {"rms_norm_eps", target.rmsEpsilon}});
+  // GGUF stores logit_scale in float32 (which install/gguf.py formats as the
+  // shortest matching float32 decimal, 0.19611613), whereas config.json holds
+  // the full float64 1/sqrt(26) (0.19611613513818404). Compare in float32.
+  NSNumber *outputMultiplier = requireNumber(text[@"output_multiplier"], "text config output_multiplier");
+  if (static_cast<float>(outputMultiplier.doubleValue) != target.logitScale)
+    throw std::invalid_argument(std::string("text config output_multiplier mismatch: ") + std::string(name) + " " +
+                                outputMultiplier.description.UTF8String + ", runtime " +
+                                @(target.logitScale).description.UTF8String);
+  if (stated(text, @"post_norm_eps"))
+    requireNumbers(text, name, "text config", {{"post_norm_eps", target.postNormEpsilon}});
+  requireLayerTypes(requireArray(text, @"layer_types", "text config layer_types"), target, name,
+                    "text config layer_types");
+  requireWholes(requireArray(text, @"eos_token_id", "text config eos_token_id"), target.stopTokens.tokens(), name,
+                "text config eos_token_id");
+  if (text[@"hidden_activation"])
+    requireEqual(requireString(text, @"hidden_activation", "text config hidden_activation"), "silu", name,
+                 "text config hidden_activation");
+  else if (text[@"hidden_act"])
+    requireEqual(requireString(text, @"hidden_act", "text config hidden_act"), "silu", name, "text config hidden_act");
+  if (NSDictionary *rope = stated(text, @"rope_parameters")) {
+    requireNumbers(rope, name, "text config rope_parameters", {{"rope_theta", target.rotaryTheta}});
+  } else if (text[@"rope_theta"]) {
+    requireNumbers(text, name, "text config", {{"rope_theta", target.rotaryTheta}});
+  }
+  for (const char *key : {"attention_bias", "tie_word_embeddings"})
+    if (text[@(key)]) requireBooleans(text, "text config", {{key, false}});
+}
+
 // Inkling-2-Mini's text configuration, in its config.json's text_config (its
 // release's or an MLX conversion's, or the one the installer derives from its
 // GGUF, whose metadata its plan checks, ggufTargetPlan): the sizes
@@ -1073,7 +1112,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"vocab_size", target.vocabularySize},
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
                   {"sliding_window", ExecutionLimits::draftContextTokens},
-                  {"rms_norm_eps", SPLASH_RMS_EPSILON}});
+                  {"rms_norm_eps", target.rmsEpsilon}});
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
   // (is_causal): Qwen4-35B-A3B's drafts' do, the other families' drafts'
@@ -1178,7 +1217,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // their edges (selector_softcap_mode after_correction, the one placement
   // the selector runs), stated where its target has one; and its tokens
   // (valid_vocab_size).
-  if (target.logitSoftcap != 0.0F || stated(flash, @"final_logit_softcapping")) {
+  if (target.draftUsesTargetSoftcap && (target.logitSoftcap != 0.0F || stated(flash, @"final_logit_softcapping"))) {
     requireNumbers(flash, "checkpoint", "draft config dflash_config",
                    {{"final_logit_softcapping", target.logitSoftcap}});
     requireEqual(requireString(flash, @"selector_softcap_mode", "draft config selector_softcap_mode"),
@@ -1204,12 +1243,13 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   const bool finalNorm = !targetLayers.empty() && targetLayers.back() == target.layers;
   if (stated(flash, @"capture_final_norm"))
     requireBooleans(flash, "draft config dflash_config", {{"capture_final_norm", finalNorm}});
-  const DFlashDraftLayout layout =
+  DFlashDraftLayout layout =
       draftLayout(target.hiddenSize, target.vocabularySize,
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
                   targetLayers, heads);
+  layout.rmsEpsilon = target.rmsEpsilon;
   // Every layer slides (layer_types), as the draft kernels attend each
   // layer's window (sliding_window) alone: a full layer read as sliding
   // drafts from keys it was not trained on, and decodes slower.
@@ -1228,6 +1268,41 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
 // without biases, of the exact GELU transformers' default activation is.
 void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
                           TargetSource source) {
+  if (layout.tower == ops::VisionTower::MuseGlimmer) {
+    // Muse Glimmer 1.5's perception encoder (muse_glimmer_vision), in
+    // transformers' names, as its config.json states them and the installer
+    // derives them from a muse-glimmer mmproj (install/gguf.py): RGB patches
+    // of two temporal slices (summed by its mmproj), a square position grid
+    // whose side is its attention windows', an exact GELU.
+    if (vision[@"model_type"])
+      requireEqual(requireString(vision, @"model_type", "vision config model_type"), "muse_glimmer_vision",
+                   sourceName(source), "vision config model_type");
+    requireNumbers(vision, sourceName(source), "vision config",
+                   {{"num_hidden_layers", layout.depth},
+                    {"hidden_size", layout.hiddenSize},
+                    {"num_attention_heads", layout.heads},
+                    {"intermediate_size", layout.intermediateSize},
+                    {"patch_size", layout.patchSize},
+                    {"merge_size", layout.spatialMerge},
+                    {"pos_emb_height", layout.positionGridSide},
+                    {"pos_emb_width", layout.positionGridSide},
+                    {"layer_norm_eps", SPLASH_MUSE_VISION_NORM_EPSILON}});
+    if (vision[@"patch_temporal"])
+      requireNumbers(vision, sourceName(source), "vision config", {{"patch_temporal", 2}});
+    if (vision[@"hidden_act"])
+      requireEqual(requireString(vision, @"hidden_act", "vision config hidden_act"), "gelu", sourceName(source),
+                   "vision config hidden_act");
+    if (vision[@"rope_parameters"]) {
+      NSDictionary *rope = requireObject(vision, @"rope_parameters", "vision config rope_parameters");
+      if (rope[@"rope_type"])
+        requireEqual(requireString(rope, @"rope_type", "vision config rope_type"), "default", sourceName(source),
+                     "vision config rope_type");
+      if (rope[@"rope_theta"])
+        requireNumbers(rope, sourceName(source), "vision config rope_parameters",
+                       {{"rope_theta", SPLASH_MUSE_VISION_ROPE_THETA}});
+    }
+    return;
+  }
   if (layout.tower == ops::VisionTower::Inkling) {
     // Its model type and the width it projects into, its text model's, where
     // it states them: a vision config that names neither is its checkpoint's
