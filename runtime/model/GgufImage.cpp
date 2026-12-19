@@ -258,35 +258,14 @@ public:
     image_.repack(std::move(repack));
   }
 
-  // Interleaves [heads * headDim, columns] rows of `firstName` and
-  // `secondName` head-by-head into a [2 * heads * headDim, columns] projection.
+  // Keep each query/gate head in its native format, in output-column order.
   void quantizedInterleavedHeads(const std::string &firstName, const std::string &secondName,
                                  uint32_t heads, uint32_t headDim, uint64_t columns) {
-    const GgufTensor *first = find(firstName, quantizedType);
-    const GgufTensor *second = find(secondName, quantizedType);
-    if (!first || !second) return;
     const uint64_t rows = uint64_t{heads} * headDim;
-    if (first->rows() != rows || first->columns() != columns)
-      throw GgufError("unexpected shape for " + firstName);
-    if (second->rows() != rows || second->columns() != columns)
-      throw GgufError("unexpected shape for " + secondName);
-    const TensorRows firstRows = planeRows(*first, rows, columns);
-    const TensorRows secondRows = planeRows(*second, rows, columns);
-    const uint32_t format = gguf_format_of(firstRows.type);
-    if (format != gguf_format_of(secondRows.type))
-      throw GgufError("interleaved head projections differ in storage format: " + firstName + ", " + secondName);
-    Repack repack = image_.planes(format, 2 * rows, columns, firstName);
     for (uint32_t head = 0; head < heads; ++head) {
-      TensorRows a = firstRows;
-      a.first = uint64_t{head} * headDim;
-      a.rows = headDim;
-      repack.sources.push_back(std::move(a));
-      TensorRows b = secondRows;
-      b.first = uint64_t{head} * headDim;
-      b.rows = headDim;
-      repack.sources.push_back(std::move(b));
+      quantized(Source(firstName, uint64_t{head} * headDim, rows), headDim, columns);
+      quantized(Source(secondName, uint64_t{head} * headDim, rows), headDim, columns);
     }
-    image_.repack(std::move(repack));
   }
 
   // The format of a routed experts' tensor [N, K] and its rows (planeRows),
@@ -911,7 +890,7 @@ struct MuseGlimmerGguf final {
   static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &expectArray,
                        const QwenTargetDimensions &g) {
     expect("attention.sliding_window", g.slidingWindow);
-    expectFloat("rope.freq_base_swa", g.rotaryTheta);
+    // Shared metadata validation checks rope.freq_base, including SWA RoPE.
     expectFloat("final_logit_softcapping", g.logitSoftcap);
     expectFloat("logit_scale", g.logitScale);
     const auto pattern = [&g](uint64_t mask) {

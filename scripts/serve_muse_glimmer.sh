@@ -15,7 +15,7 @@
 #   DRAFT          DFlash2 draft repo/dir; leave unset to use the family's draft
 #   CTX            max context tokens (default: 32768; the model's native is 1048576)
 #   MEM            Metal memory budget (default: auto = engine memory planner)
-#   KV_FORMAT      int8 | bf16 | nvfp4 (default: nvfp4)
+#   KV_FORMAT      int8 | bf16 (default: int8)
 #   PORT           bind port (default: 8080)
 #   LANGUAGE_ONLY  1 to skip the vision tower (default: 0)
 set -euo pipefail
@@ -25,7 +25,7 @@ MODEL="${MODEL:-meta-models/Muse-Glimmer-1.5-30B}"
 SERVED_NAME="${SERVED_NAME:-muse-glimmer-30b}"
 CTX="${CTX:-32768}"
 MEM="${MEM:-auto}"
-KV_FORMAT="${KV_FORMAT:-nvfp4}"
+KV_FORMAT="${KV_FORMAT:-int8}"
 PORT="${PORT:-8080}"
 LANGUAGE_ONLY="${LANGUAGE_ONLY:-0}"
 EXTRA_ARGS=("${@}")
@@ -52,4 +52,4 @@ if [[ "$LANGUAGE_ONLY" == "1" ]]; then
   ARGS+=(--language-only)
 fi
 
-exec ./splash serve "${ARGS[@]}" "${EXTRA_ARGS[@]}"
+exec "${PYTHON:-.venv/bin/python}" install/launcher.py serve "${ARGS[@]}" "${EXTRA_ARGS[@]}"

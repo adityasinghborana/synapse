@@ -489,7 +489,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   // tile's rows the segments run their own dispatches on the row groups (an
   // input offset per group in the fused kernel computed wrong rows for one
   // format set on an M4 under shader validation).
-  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16 &&
+  if (segments.size() > 1 && segments.size() <= kFusedSegments && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16 &&
       (groups == 1 || config.decodeInt8)) {
     fused();
     return;
@@ -515,7 +515,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
   const auto [n, k] = w.matrix;
   const char epilogue = epilogueSuffix(w.epilogue);
   const uint32_t rowTiles = plan.storageRows() / GGUF_PREFILL_ROWS;
-  if (w.epilogue == LinearEpilogue::None && !p.planeInputs()) {
+  if (w.epilogue == LinearEpilogue::None && !p.planeInputs() && p.blocks().segments.size() <= kFusedSegments) {
     const std::vector<QuantizedSegment> &segments = p.blocks().segments;
     std::vector<uint32_t> formats;
     for (const QuantizedSegment &s : segments)
@@ -633,7 +633,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   const auto [partials, counters] = splitScratch(b, config.splits);
   // The fused kernel writes bf16, as the staged tile's: fp32 rows of several
   // tensors run each tensor's own fp32 dispatch.
-  if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
+  if (segments.size() > 1 && segments.size() <= kFusedSegments && plan.destination() == FloatOutput::BFloat16) {
     std::vector<const QuantizedSegment *> order;
     for (const QuantizedSegment &s : segments) order.push_back(&s);
     std::vector<metal::MetalBuffer> bindings{b.scratch.input, b.scratch.sums};
@@ -683,7 +683,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
         u);
     return;
   }
-  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
+  if (segments.size() > 1 && segments.size() <= kFusedSegments && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
     std::vector<metal::MetalBuffer> bindings{b.input};
     const GgufColumnFusedParams params = fusedSegments(
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
@@ -827,7 +827,8 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     addDecodeTensor(b, w.epilogue, segments.front(), gate, tensor);
     return;
   }
-  if (w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
+  if (w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16 &&
+      segments.size() <= kFusedSegments) {
     std::vector<metal::MetalBuffer> bindings{b.input};
     const GgufColumnFusedParams params = fusedSegments(
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},

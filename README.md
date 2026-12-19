@@ -152,7 +152,7 @@ Muse Glimmer 1.5 is a 30B **dense** vision-language model (no routed experts), s
 ./scripts/serve_muse_glimmer.sh
 ```
 
-The server defaults to `127.0.0.1:8080`, 32K context, `nvfp4` KV, and the engine's automatic memory planner. Override with `MODEL`, `CTX`, `MEM`, `KV_FORMAT`, and `PORT`; point `MODEL_DIR` at a local checkpoint to serve offline, or set `LANGUAGE_ONLY=1` to skip the vision tower. The DFlash2 draft is taken from the family's released one; set `DRAFT` to override.
+The server defaults to `127.0.0.1:8080`, 32K context, `int8` KV, and the engine's automatic memory planner. Override with `MODEL`, `CTX`, `MEM`, `KV_FORMAT`, and `PORT`; point `MODEL_DIR` at a local checkpoint to serve offline, or set `LANGUAGE_ONLY=1` to skip the vision tower. The DFlash2 draft is taken from the family's released one; set `DRAFT` to override.
 
 ---
 

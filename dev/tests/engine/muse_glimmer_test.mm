@@ -228,7 +228,6 @@ void testConfigInspection() {
       test_gguf::float32Key("muse-glimmer.attention.layer_norm_rms_epsilon", kTargetRmsEps),
       test_gguf::uint32Key("muse-glimmer.attention.sliding_window", 2048),
       test_gguf::float32Key("muse-glimmer.rope.freq_base", 500000.0F),
-      test_gguf::float32Key("muse-glimmer.rope.freq_base_swa", 500000.0F),
       test_gguf::float32Key("muse-glimmer.final_logit_softcapping", kMuseLogitSoftcap),
       test_gguf::float32Key("muse-glimmer.logit_scale", kMuseLogitScale),
       test_gguf::boolArrayKey("muse-glimmer.attention.sliding_window_pattern", headerSliding),
@@ -288,6 +287,19 @@ void testNormalization(metal::MetalBackend &backend) {
   });
   std::vector<double> weightsF64(kMuseHidden);
   for (uint32_t i = 0; i < kMuseHidden; ++i) weightsF64[i] = ptr<float>(weights.buffer)[i];
+
+  // BF16 draft norms must fall back to plain output for custom epsilon.
+  {
+    const auto bf = test::makeNormWeights(backend, kMuseHidden, false, [](uint32_t) { return 1.0F; });
+    const auto input = upload(backend, randomBf16(rng, kMuseHidden, 0.003F));
+    const auto plain = sharedBuffer(backend, kMuseHidden * 2);
+    const auto fallback = sharedBuffer(backend, kMuseHidden * 2);
+    metal::CommandGraph graph;
+    ops::Normalization::addRms(graph, input, bf, plain, kMuseHidden, 1, {}, ops::LinearInput::Plain, kTargetRmsEps);
+    ops::Normalization::addRms(graph, input, bf, fallback, kMuseHidden, 1, {}, ops::LinearInput::Table16, kTargetRmsEps);
+    runGraph(backend, graph);
+    require(std::memcmp(plain.contents(), fallback.contents(), kMuseHidden * 2) == 0, "BF16 epsilon fallback");
+  }
 
   // Unweighted 1e-5 RMS norm (prefill embedding norm), including small magnitude rows (~3e-3)
   // where 1e-5 vs 1e-6 differs by >2x.
@@ -841,7 +853,7 @@ std::pair<test_gguf::Tensor, std::vector<double>> makeF32Tensor(const std::strin
   return {{name, std::move(dims), model::ggml::kF32, std::move(raw)}, std::move(f64)};
 }
 
-void testSyntheticTargetGguf(metal::MetalBackend &backend) {
+void testSyntheticTargetGguf(metal::MetalBackend &backend, bool mixed = false) {
   model::MuseGlimmerLayout layout;
   layout.layers = 4;
   layout.hiddenSize = 256;
@@ -912,7 +924,17 @@ void testSyntheticTargetGguf(metal::MetalBackend &backend) {
     tensors.push_back(std::move(fnT));
     tensors.push_back(std::move(pfnT));
     tensors.push_back({p + "attn_q.weight", {H, qWidth}, gguf_fixtures::kQ8_0, lw.wq.bytes});
-    tensors.push_back({p + "attn_gate.weight", {H, qWidth}, gguf_fixtures::kQ8_0, lw.wgate.bytes});
+    if (mixed) {
+      test_gguf::Bytes half(lw.wgate.dequant.size() * 2);
+      for (size_t i = 0; i < lw.wgate.dequant.size(); ++i) {
+        const uint16_t bits = gguf_reference::f2h(lw.wgate.dequant[i]);
+        std::memcpy(half.data() + i * 2, &bits, 2);
+        lw.wgate.dequant[i] = gguf_reference::h2f(bits);
+      }
+      tensors.push_back({p + "attn_gate.weight", {H, qWidth}, 1, std::move(half)});
+    } else {
+      tensors.push_back({p + "attn_gate.weight", {H, qWidth}, gguf_fixtures::kQ8_0, lw.wgate.bytes});
+    }
     tensors.push_back({p + "attn_k.weight", {H, kvWidth}, gguf_fixtures::kQ8_0, lw.wk.bytes});
     tensors.push_back({p + "attn_v.weight", {H, kvWidth}, gguf_fixtures::kQ8_0, lw.wv.bytes});
     tensors.push_back({p + "attn_output.weight", {qWidth, H}, gguf_fixtures::kQ8_0, lw.wo.bytes});
@@ -933,7 +955,6 @@ void testSyntheticTargetGguf(metal::MetalBackend &backend) {
       test_gguf::float32Key("muse-glimmer.attention.layer_norm_rms_epsilon", kTargetRmsEps),
       test_gguf::uint32Key("muse-glimmer.attention.sliding_window", 2048),
       test_gguf::float32Key("muse-glimmer.rope.freq_base", 500000.0F),
-      test_gguf::float32Key("muse-glimmer.rope.freq_base_swa", 500000.0F),
       test_gguf::float32Key("muse-glimmer.final_logit_softcapping", kMuseLogitSoftcap),
       test_gguf::float32Key("muse-glimmer.logit_scale", kMuseLogitScale),
       test_gguf::boolArrayKey("muse-glimmer.attention.sliding_window_pattern", {true, true, true, false}),
@@ -945,19 +966,25 @@ void testSyntheticTargetGguf(metal::MetalBackend &backend) {
   test::writeFile(ggufPath, test_gguf::file(keys, tensors));
   test::writeSyntheticShard(root.path() / "draft" / "model.safetensors", test::draftTensors(draft));
 
-  // Verify GGUF planner interleaves attn_q + attn_gate per query head on every layer.
+  // Each head remains a separate native-format segment in q/gate order.
   model::WeightSource source(ggufPath);
   const model::GgufFile parsed(source);
   const auto images = model::gguf::planImages(parsed, "muse-glimmer", layout);
-  for (uint32_t l = 0; l < layout.layers; ++l) {
-    const std::string qName = "blk." + std::to_string(l) + ".attn_q.weight";
-    const model::gguf::Repack *repack = nullptr;
-    for (const auto &image : images)
-      if ((repack = gguf_fixtures::repackOf(image, qName))) break;
-    require(repack && repack->sources.size() == 64 &&
-                repack->sources[1].name == "blk." + std::to_string(l) + ".attn_gate.weight",
-            "MuseGlimmerGguf must interleave attn_q + attn_gate across 32 heads");
+  uint32_t queryHeads = 0, gateHeads = 0;
+  for (const auto &image : images) {
+    for (const auto &repack : image.repacks) {
+      if (repack.sources.empty()) continue;
+      const auto &rows = repack.sources.front();
+      const bool query = rows.name.ends_with(".attn_q.weight");
+      const bool gate = rows.name.ends_with(".attn_gate.weight");
+      if (!query && !gate) continue;
+      require(repack.sources.size() == 1 && rows.rows == 128, "one native-format head per segment");
+      require(rows.type == (gate && mixed ? 1u : gguf_fixtures::kQ8_0), "head format preserved");
+      queryHeads += query;
+      gateHeads += gate;
+    }
   }
+  require(queryHeads == layout.layers * 32 && gateHeads == queryHeads, "all query/gate heads packed");
 
   // Load model + run Runtime prefill and compare against fp64 reference forward pass.
   const auto descriptor = model::makeModelDescriptor("muse-glimmer-tiny", layout, draft,
@@ -1152,6 +1179,7 @@ int main(int argc, char **argv) {
       testLogitFinish(backend);
       testPagedAttentionKv2(backend);
       testSyntheticTargetGguf(backend);
+      testSyntheticTargetGguf(backend, true);
       std::cout << "Muse-Glimmer-1.5 tests PASS\n";
       return 0;
     } catch (const std::exception &error) {

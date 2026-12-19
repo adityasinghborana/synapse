@@ -49,8 +49,8 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph,
   requireBytes(input, bytes, "norm input");
   requireBytes(output, bytes, "norm output");
   if (epsilon != static_cast<float>(SPLASH_RMS_EPSILON)) {
-    if (layout != LinearInput::Plain) {
-      if (!weight.float32) throw std::invalid_argument("custom epsilon table RMS norm requires F32 weights");
+    // BF16 draft norms use the plain epsilon kernel; Linear prepares its input separately.
+    if (layout != LinearInput::Plain && weight.float32) {
       requireTableScratch(scratch, layout, width, rows);
       graph.add(normKernel(std::string("norm_rms_eps") + tableSuffix(layout) + "_decode", weight, width),
                 {input, weight.buffer, output, scratch.input, scratch.sums}, RmsNormEpsParams{width, epsilon},
