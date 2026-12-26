@@ -265,6 +265,10 @@ class ChatFormat:
     # the frame (Muse Glimmer's replace_image_token): one token each, or None.
     image_open: str | None = None
     image_close: str | None = None
+    # Whether the model prefixes each message with recipient routing such as
+    # ` to=self<|message|>` / `<|start|>assistant to=user<|message|>` (Muse
+    # Glimmer 1.5). Leaves all other families' parsers untouched.
+    channel_routing: bool = False
 
     def __post_init__(self):
         """A format frames its answer's text with a close or not at all, and
@@ -437,4 +441,5 @@ MUSE_GLIMMER = ChatFormat(
     image_pad="<|patch|>",
     image_open="<|image_start|>",
     image_close="<|image_end|>",
+    channel_routing=True,
 )

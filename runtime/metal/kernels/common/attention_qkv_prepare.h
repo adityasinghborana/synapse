@@ -24,7 +24,7 @@
 // the layer's pages store them (splash_store_kv_slot), before any tile of
 // the attention reads them.
 template <uint QHeads, uint KHeads, uint HeadDim, uint RotaryPairs, bool Gated, class W, typename CacheElement,
-          bool ValuesTokenMajor>
+          bool ValuesTokenMajor, bool SplitGate = false>
 inline void full_qkv_storage_phase(
     device const bfloat *qkv, device const W *q_norm,
     device const W *k_norm, device const float *rope_cos,
@@ -35,8 +35,8 @@ inline void full_qkv_storage_phase(
     float rms_epsilon = kRmsEpsilon) {
   static_assert(QHeads % KHeads == 0);
   static_assert(2 * RotaryPairs <= HeadDim, "the rotated pairs are dimensions of the head");
-  constexpr uint QStride = Gated ? 2 * HeadDim : HeadDim;
-  constexpr uint PackedStride = QHeads * QStride + 2 * KHeads * HeadDim;
+  constexpr uint QStride = Gated && !SplitGate ? 2 * HeadDim : HeadDim;
+  constexpr uint PackedStride = QHeads * (Gated ? 2 * HeadDim : HeadDim) + 2 * KHeads * HeadDim;
   constexpr uint QWidth = QHeads * QStride, KWidth = KHeads * HeadDim;
   const uint sequence_row = group.y;
   constant SplashAttentionSequence &sequence = params.sequence[group.z];

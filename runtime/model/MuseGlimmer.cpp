@@ -29,12 +29,10 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
             offset += segment.outputSize;
             packed.segments.push_back(std::move(segment));
           };
-          for (uint32_t head = 0; head < layout.attentionQueryHeads; ++head) {
-            append("attn-q-head");
-            append("attn-gate-head");
-          }
+          append("attn-q");
           append("attn-k");
           append("attn-v");
+          append("attn-gate");
           attention.inputProjection = {layout.packedFullWidth, layout.hiddenSize, std::move(packed)};
           attention.queryNorm = format.norm(file, layout.attentionHeadDimension, "query-norm");
           attention.keyNorm = format.norm(file, layout.attentionHeadDimension, "key-norm");

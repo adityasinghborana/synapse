@@ -52,7 +52,8 @@ inline void splash_attention_split_phase(
 // packed row, at its output row (splash_attention_output), and with Table
 // into the out-projection's table too. A reduce that adds learned sinks
 // passes the layer's, one per query head, last.
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, bool Table, class... Sinks>
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, bool Table,
+          bool SplitGate = false, class... Sinks>
 inline void splash_attention_reduce_phase(
     device const float *partials, device const float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device bfloat *table, device float *sums, device const SplashLaneRows *layout,
@@ -74,7 +75,7 @@ inline void splash_attention_reduce_phase(
       thread_index, weights, group_values, splash_group_sinks<QueryHeadsPerKVHead>(group.x, sinks)...);
   const SplashAttentionOutput place = splash_attention_output(
       params, s, rows, tile.first_position - sequence.committed_tokens + fused_row / QueryHeadsPerKVHead);
-  splash_attention_output_row<KVHeads * QueryHeadsPerKVHead, KVHeads, HeadDim, Gated, Table>(
+  splash_attention_output_row<KVHeads * QueryHeadsPerKVHead, KVHeads, HeadDim, Gated, Table, SplitGate>(
       value, packed_qkv, hidden, table, sums, place.packed, place.output,
       group.x * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead, thread_index, place.writes, pairs);
 }
@@ -141,7 +142,7 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16_d128_w2047, 2, 16, 128, 2047,
 // parameters; a reduce that adds learned sinks binds the layer's, an F32 per
 // query head, before them. Each is compiled plain and, _table16, writing
 // the out-projection's Table16 input too.
-#define PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, Table)                       \
+#define PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, Table, SplitGate)            \
   kernel void Name(                                                                                           \
       device const float *partials [[buffer(0)]],                                                             \
       device const float *statistics [[buffer(1)]],                                                           \
@@ -156,7 +157,7 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16_d128_w2047, 2, 16, 128, 2047,
     threadgroup float weights[SplashAttentionMaximumSplits];                                                  \
     threadgroup float group_values[HeadDim / 32];                                                             \
     threadgroup bfloat pairs[HeadDim];                                                                        \
-    splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Table>(                               \
+    splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Table, SplitGate>(                    \
         partials, statistics, packed_qkv, hidden, table, sums, layout, params, group, thread_index, weights,   \
         group_values, pairs);                                                                                 \
   }
@@ -176,25 +177,29 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16_d128_w2047, 2, 16, 128, 2047,
     threadgroup float weights[SplashAttentionMaximumSplits];                                                  \
     threadgroup float group_values[HeadDim / 32];                                                             \
     threadgroup bfloat pairs[HeadDim];                                                                        \
-    splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Table>(                               \
+    splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Table, false>(                        \
         partials, statistics, packed_qkv, hidden, table, sums, layout, params, group, thread_index, weights,   \
         group_values, pairs, sinks);                                                                          \
   }
 #define PAGED_ATTENTION_REDUCE(Name, Heads, Group, HeadDim, Window, Gated)                                     \
-  PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, false)                             \
-  PAGED_ATTENTION_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, Window, Gated, true)
+  PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, false, false)                      \
+  PAGED_ATTENTION_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, Window, Gated, true, false)
+#define PAGED_ATTENTION_REDUCE_SPLIT_GATE(Name, Heads, Group, HeadDim, Window)                                 \
+  PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, true, false, true)                        \
+  PAGED_ATTENTION_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, Window, true, true, true)
 #define PAGED_ATTENTION_SINK_REDUCE(Name, Heads, Group, HeadDim, Window, Gated)                                \
   PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, false)                        \
   PAGED_ATTENTION_SINK_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, Window, Gated, true)
 PAGED_ATTENTION_REDUCE(attention_reduce, 4, 6, 256, 0, true)
 PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g8, 2, 8, 256, 0, true)
 PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g16, 2, 16, 256, 0, true)
-PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g16_d128, 2, 16, 128, 0, true)
-PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g16_d128_w2047, 2, 16, 128, 2047, true)
+PAGED_ATTENTION_REDUCE_SPLIT_GATE(attention_reduce_kv2_g16_d128, 2, 16, 128, 0)
+PAGED_ATTENTION_REDUCE_SPLIT_GATE(attention_reduce_kv2_g16_d128_w2047, 2, 16, 128, 2047)
 // Flint's layers have no output gate.
 PAGED_ATTENTION_SINK_REDUCE(attention_reduce_kv4_g8_d128_sinks, 4, 8, 128, 0, false)
 PAGED_ATTENTION_SINK_REDUCE(attention_reduce_kv4_g8_d128_w512_sinks, 4, 8, 128, 512, false)
 #undef PAGED_ATTENTION_SINK_REDUCE
+#undef PAGED_ATTENTION_REDUCE_SPLIT_GATE
 #undef PAGED_ATTENTION_REDUCE
 #undef PAGED_ATTENTION_SINK_REDUCE_KERNEL
 #undef PAGED_ATTENTION_REDUCE_KERNEL

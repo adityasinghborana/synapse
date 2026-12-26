@@ -258,16 +258,6 @@ public:
     image_.repack(std::move(repack));
   }
 
-  // Keep each query/gate head in its native format, in output-column order.
-  void quantizedInterleavedHeads(const std::string &firstName, const std::string &secondName,
-                                 uint32_t heads, uint32_t headDim, uint64_t columns) {
-    const uint64_t rows = uint64_t{heads} * headDim;
-    for (uint32_t head = 0; head < heads; ++head) {
-      quantized(Source(firstName, uint64_t{head} * headDim, rows), headDim, columns);
-      quantized(Source(secondName, uint64_t{head} * headDim, rows), headDim, columns);
-    }
-  }
-
   // The format of a routed experts' tensor [N, K] and its rows (planeRows),
   // throwing unless they are whole plane tiles: of BF16 or F16 values that are
   // exactly MXFP8's (a release's MXFP8 experts that Unsloth's UD-Q8_K_XL widens
@@ -904,14 +894,16 @@ struct MuseGlimmerGguf final {
     expectArray("attention.sliding_window_pattern", pattern(g.slidingLayers));
   }
 
+  // Pack [attn_q, attn_k, attn_v, attn_gate] as 4 contiguous native-format tensors so
+  // q+k+v fuse into one dispatch and gate runs as one full-width dispatch (2 total).
   static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
     const std::string p = prefix(index);
     b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
-    b.quantizedInterleavedHeads(p + "attn_q.weight", p + "attn_gate.weight",
-                                g.attentionQueryHeads, g.attentionHeadDimension, g.hiddenSize);
+    b.quantized(p + "attn_q.weight", g.attentionWidth, g.hiddenSize);
     const uint64_t kvRows = uint64_t{g.attentionKvHeads} * g.attentionHeadDimension;
     b.quantized(p + "attn_k.weight", kvRows, g.hiddenSize);
     b.quantized(p + "attn_v.weight", kvRows, g.hiddenSize);
+    b.quantized(p + "attn_gate.weight", g.attentionWidth, g.hiddenSize);
     b.floatNorm(p + "attn_q_norm.weight", g.attentionHeadDimension);
     b.floatNorm(p + "attn_k_norm.weight", g.attentionHeadDimension);
     b.quantized(p + "attn_output.weight", g.hiddenSize, g.attentionWidth);

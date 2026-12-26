@@ -470,16 +470,16 @@ void testPagedAttentionKv2(metal::MetalBackend &backend) {
                             const std::vector<std::optional<uint32_t>> *treeParents = nullptr) {
     // Prepare normalized + rotated K and V for all tokens [0..totalTokens), quantized if INT8.
     const auto indexPackedQ = [](uint32_t row, uint32_t qh, uint32_t d) {
-      return size_t(row) * kPackedWidth + size_t(qh) * 2 * kDim + d;
-    };
-    const auto indexPackedGate = [](uint32_t row, uint32_t qh, uint32_t d) {
-      return size_t(row) * kPackedWidth + (size_t(qh) * 2 + 1) * kDim + d;
+      return size_t(row) * kPackedWidth + size_t(qh) * kDim + d;
     };
     const auto indexPackedK = [](uint32_t row, uint32_t kh, uint32_t d) {
-      return size_t(row) * kPackedWidth + size_t(kQueryHeads) * 2 * kDim + size_t(kh) * kDim + d;
+      return size_t(row) * kPackedWidth + size_t(kQueryHeads) * kDim + size_t(kh) * kDim + d;
     };
     const auto indexPackedV = [](uint32_t row, uint32_t kh, uint32_t d) {
-      return size_t(row) * kPackedWidth + (size_t(kQueryHeads) * 2 + kKvHeads) * kDim + size_t(kh) * kDim + d;
+      return size_t(row) * kPackedWidth + (size_t(kQueryHeads) + kKvHeads) * kDim + size_t(kh) * kDim + d;
+    };
+    const auto indexPackedGate = [](uint32_t row, uint32_t qh, uint32_t d) {
+      return size_t(row) * kPackedWidth + (size_t(kQueryHeads) + 2 * kKvHeads) * kDim + size_t(qh) * kDim + d;
     };
 
     const auto normAndRotate = [&](const uint16_t *src, const std::vector<double> &w, uint32_t pos, bool rotate) {
@@ -966,11 +966,11 @@ void testSyntheticTargetGguf(metal::MetalBackend &backend, bool mixed = false) {
   test::writeFile(ggufPath, test_gguf::file(keys, tensors));
   test::writeSyntheticShard(root.path() / "draft" / "model.safetensors", test::draftTensors(draft));
 
-  // Each head remains a separate native-format segment in q/gate order.
+  // Each layer packs [attn_q, attn_k, attn_v, attn_gate] as 4 contiguous native-format tensors.
   model::WeightSource source(ggufPath);
   const model::GgufFile parsed(source);
   const auto images = model::gguf::planImages(parsed, "muse-glimmer", layout);
-  uint32_t queryHeads = 0, gateHeads = 0;
+  uint32_t queryCount = 0, gateCount = 0;
   for (const auto &image : images) {
     for (const auto &repack : image.repacks) {
       if (repack.sources.empty()) continue;
@@ -978,13 +978,13 @@ void testSyntheticTargetGguf(metal::MetalBackend &backend, bool mixed = false) {
       const bool query = rows.name.ends_with(".attn_q.weight");
       const bool gate = rows.name.ends_with(".attn_gate.weight");
       if (!query && !gate) continue;
-      require(repack.sources.size() == 1 && rows.rows == 128, "one native-format head per segment");
-      require(rows.type == (gate && mixed ? 1u : gguf_fixtures::kQ8_0), "head format preserved");
-      queryHeads += query;
-      gateHeads += gate;
+      require(repack.sources.size() == 1 && rows.rows == qWidth, "one whole native-format tensor per segment");
+      require(rows.type == (gate && mixed ? 1u : gguf_fixtures::kQ8_0), "projection format preserved");
+      queryCount += query;
+      gateCount += gate;
     }
   }
-  require(queryHeads == layout.layers * 32 && gateHeads == queryHeads, "all query/gate heads packed");
+  require(queryCount == layout.layers && gateCount == layout.layers, "all query/gate tensors packed");
 
   // Load model + run Runtime prefill and compare against fp64 reference forward pass.
   const auto descriptor = model::makeModelDescriptor("muse-glimmer-tiny", layout, draft,

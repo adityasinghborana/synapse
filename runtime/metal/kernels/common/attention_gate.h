@@ -15,7 +15,7 @@
 // thread of the first HeadDim / 2 a pair of the row's elements, whole
 // simdgroups a 64-element span, from `pairs`, which holds every thread's
 // element. `writes` is the threadgroup's, which every thread reaches.
-template <uint QHeads, uint KHeads, uint HeadDim, bool Gated, bool Table>
+template <uint QHeads, uint KHeads, uint HeadDim, bool Gated, bool Table, bool SplitGate = false>
 inline void splash_attention_output_row(bfloat value, device const bfloat *packed_qkv, device bfloat *hidden,
                                         device bfloat *table, device float *sums, ulong packed, ulong output,
                                         uint query_head, uint dimension, bool writes, threadgroup bfloat *pairs) {
@@ -24,8 +24,10 @@ inline void splash_attention_output_row(bfloat value, device const bfloat *packe
   bfloat element = value;
   if constexpr (Gated) {
     constexpr uint PackedStride = QHeads * 2 * HeadDim + 2 * KHeads * HeadDim;
+    constexpr uint GateBase = SplitGate ? QHeads * HeadDim + 2 * KHeads * HeadDim : HeadDim;
+    constexpr uint GateStride = SplitGate ? HeadDim : 2 * HeadDim;
     if (writes) {
-      const float gate = float(packed_qkv[packed * PackedStride + query_head * 2 * HeadDim + HeadDim + dimension]);
+      const float gate = float(packed_qkv[packed * PackedStride + GateBase + query_head * GateStride + dimension]);
       element = bfloat(float(value) * splash_sigmoid(gate));
     }
   }

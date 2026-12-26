@@ -141,6 +141,36 @@ def _prefix_function(text):
     return lengths
 
 
+_CHANNEL_PREFIX = "<|start|>assistant to="
+_CHANNEL_OPENINGS = (_CHANNEL_PREFIX, " to=", "to=")
+_CHANNEL_MESSAGE = "<|message|>"
+_CHANNEL_EOM = "<|eom|>"
+
+
+def _channel_header(text, prefix):
+    """Parse `<prefix><recipient><|message|>` at the start of `text`.
+
+    Returns `("match", recipient, after)` when complete, `("wait", None, None)`
+    when more text may complete the header, or `("miss", None, None)` when
+    `text` cannot begin a channel header with `prefix`.
+    """
+    end = text.find("<", len(prefix), len(prefix) + MAX_NAME_LENGTH + 1)
+    if end < 0:
+        body = text[len(prefix) :]
+        if len(body) > MAX_NAME_LENGTH or any(ch.isspace() for ch in body):
+            return ("miss", None, None)
+        return ("wait", None, None)
+    recipient = text[len(prefix) : end]
+    if not recipient or any(ch.isspace() for ch in recipient):
+        return ("miss", None, None)
+    rest = text[end:]
+    if len(rest) < len(_CHANNEL_MESSAGE) and _CHANNEL_MESSAGE.startswith(rest):
+        return ("wait", None, None)
+    if rest.startswith(_CHANNEL_MESSAGE):
+        return ("match", recipient, rest[len(_CHANNEL_MESSAGE) :])
+    return ("miss", None, None)
+
+
 class ReasoningSplitter:
     """The output's reasoning and its answer, as the output arrives, in the
     blocks of its chat format. The reasoning starts the output where the
@@ -167,25 +197,31 @@ class ReasoningSplitter:
         self.reasoning = thinking
         self.think_open = THINK_START if chat_format is None else chat_format.think_open
         self.think_close = THINK_END if chat_format is None else chat_format.think_close
+        # Whether the model routes messages with `to=<recipient><|message|>`.
+        self.channel_routing = bool(chat_format is not None and chat_format.channel_routing)
+        self.channel_openings = _CHANNEL_OPENINGS if self.channel_routing else ()
         # Whether the output may yet open its reasoning: until it shows
         # whether it starts with think_open. A format whose reasoning returns
         # opens it wherever its answer holds think_open (content_tags).
         self.opening = (
             not thinking
             and chat_format is not None
-            and bool(chat_format.think_start_ids)
-            and not chat_format.reasoning_returns
+            and (
+                (bool(chat_format.think_start_ids) and not chat_format.reasoning_returns)
+                or self.channel_routing
+            )
         )
         self.pending = ""
         # Whether the newlines after the reasoning's close, which set the
         # answer apart in the chat template's layout of a turn, are still to
         # be dropped.
         self.separator = False
-        self.ends = (
-            (self.think_close, chat_format.call_syntax.call_open)
-            if tool_calls and chat_format.calls_end_reasoning
-            else (self.think_close,)
-        )
+        ends = [self.think_close]
+        if tool_calls and chat_format.calls_end_reasoning:
+            ends.append(chat_format.call_syntax.call_open)
+        if self.channel_routing:
+            ends.append(_CHANNEL_PREFIX)
+        self.ends = tuple(ends)
         # The tags the answer holds that are not its text: those that frame
         # its text, think_open where reasoning returns after text, and a
         # call's call_tag where the answer's text is framed, whose call stays
@@ -197,7 +233,9 @@ class ReasoningSplitter:
         # The kinds after the call_tag of the tags it begins, which a message
         # the model names holds after its name.
         self.kinds = ()
-        if chat_format is not None:
+        if self.channel_routing:
+            self.content_tags = (_CHANNEL_PREFIX, _CHANNEL_EOM)
+        elif chat_format is not None:
             self.content_tags = (
                 chat_format.text_frames
                 + tuple(tag for tag in (chat_format.text_close,) if tag)
@@ -216,15 +254,36 @@ class ReasoningSplitter:
     def put(self, text):
         if self.opening:
             self.pending += text
-            if len(self.pending) < len(self.think_open) and self.think_open.startswith(
-                self.pending
-            ):
-                return []
-            self.opening = False
-            text, self.pending = self.pending, ""
-            if text.startswith(self.think_open):
-                self.reasoning = True
-                text = text[len(self.think_open) :]
+            if self.channel_routing:
+                for prefix in self.channel_openings:
+                    if len(self.pending) < len(prefix) and prefix.startswith(self.pending):
+                        return []
+                    if self.pending.startswith(prefix):
+                        status, recipient, after = _channel_header(self.pending, prefix)
+                        if status == "wait":
+                            return []
+                        self.opening = False
+                        if status == "match":
+                            self.pending = ""
+                            if recipient == "self":
+                                self.reasoning = True
+                            text = after
+                        else:
+                            text, self.pending = self.pending, ""
+                        break
+                else:
+                    self.opening = False
+                    text, self.pending = self.pending, ""
+            else:
+                if len(self.pending) < len(self.think_open) and self.think_open.startswith(
+                    self.pending
+                ):
+                    return []
+                self.opening = False
+                text, self.pending = self.pending, ""
+                if text.startswith(self.think_open):
+                    self.reasoning = True
+                    text = text[len(self.think_open) :]
         if not self.reasoning:
             return self._content(text)
         return self._reasoning(text)
@@ -304,6 +363,20 @@ class ReasoningSplitter:
                     if any(rest.startswith(kind) for kind in self.kinds):
                         self.pending = tag + rest
                         continue
+            if self.channel_routing and tag == _CHANNEL_PREFIX:
+                status, recipient, after = _channel_header(self.pending, tag)
+                if status == "wait":
+                    return output
+                if status == "match":
+                    self.pending = after
+                    if recipient == "self":
+                        self.reasoning = True
+                        text, self.pending = self.pending, ""
+                        return output + self._reasoning(text)
+                    continue
+                output.append(("content", tag))
+                self.pending = self.pending[len(tag) :]
+                continue
             # A tag that a longer one begins, at the text's end, waits for
             # the text that tells them apart.
             if any(
@@ -312,6 +385,8 @@ class ReasoningSplitter:
             ):
                 return output
             self.pending = self.pending[len(tag) :]
+            if self.channel_routing:
+                continue
             if tag == self.think_open:
                 self.reasoning = True
                 text, self.pending = self.pending, ""
