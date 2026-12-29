@@ -163,6 +163,7 @@ class ModelFamily:
 
 FAMILIES = (
     ModelFamily("Qwen3.8-27B", "incoai/Qwen3.8-27B-DFlash2", QWEN, QWEN_SAMPLING),
+    ModelFamily("Qwen3.5-4B", "SpaceB-Lab/Qwen3.5-4B-DFlash2", QWEN, QWEN_SAMPLING),
     ModelFamily(
         "Qwen3.6-35B-A3B", "incoai/Qwen3.6-35B-A3B-DFlash2", QWEN, QWEN_SAMPLING
     ),

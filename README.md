@@ -23,6 +23,22 @@ Measured on `Qwen4-35B-A3B` (5-prompt agent/coding suite via [`scripts/bench.sh`
 
 > **Why `hybrid-iq2nonexp-q4early4` works:** In `UD-IQ2_M`, early layers `blk.0..7` are compressed down to ~2 bits (`IQ2_S`), while `blk.8..39` remain ~3 bits (`IQ3_XXS`/`IQ3_S`). Upgrading only `blk.0..3` to `UD-Q4_K_M` while keeping `UD-IQ2_M`'s non-experts (`output.weight`, attention, routers — saving 751 MiB) fits **100% resident on 24 GB**, raises top-1 agreement above pure `UD-IQ2_M` (**93.75%** vs 92.71%), cuts median KL **2.5×**, and avoids cross-build LM-head boundary spikes.
 
+### `Qwen3.5-4B` (`Q4_K_M`, untouched) + `SpaceB-Lab/Qwen3.5-4B-DFlash2`
+
+Measured on the same **M4 Pro (16-core, 24 GB, `251.1 GB/s` probed DRAM)** with the untouched `Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf` (`2.708 GB`: `Q4_K` 55.8%, `Q6_K` 31.2%, `Q5_K` 12.8%, `F32` 0.1%; `int8` KV, `fp32` GDN state, `temp=0`, 3 prompts × 256 tokens):
+
+| Engine / Configuration | `coding` | `math` | `prose` | Overall (wall) | `C=2` AGG | `C=4` AGG |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `llama-server` plain (`-fa on`, `q8_0` KV) | 59.42 tok/s | 59.27 tok/s | 59.40 tok/s | 59.60 tok/s | — | — |
+| `llama-server` + DFlash2 (`d2t98k-Q4_0`) | 105.43 tok/s | 108.39 tok/s | 77.03 tok/s | 95.03 tok/s | — | — |
+| **Synapse plain** (`M=1`, no draft) | — | — | — | **76.3 tok/s** (`13.11 ms`, `213.6 GB/s` incl. state) | — | — |
+| Synapse + DFlash2 (baseline `qwen3.5-4b`) | 182.8 tok/s (`171.90` wall) | 189.4 tok/s (`170.32` wall) | 149.9 tok/s (`145.51` wall) | 161.63 tok/s (`25.64 ms/cyc`) | 217.12 tok/s | 253.95 tok/s |
+| **Synapse + DFlash2 (`kApple9ProRegisterTiers`)** | **208.3 tok/s** (`192.32` wall, 5.0 tok/cyc) | **197.8 tok/s** (`178.10` wall, 4.7 tok/cyc) | **158.7 tok/s** (`153.86` wall, 3.8 tok/cyc) | **173.27 tok/s** (`23.46 ms/cyc`, **`2.91×`** plain / **`1.82×`** llama+DFlash2) | **233.35 tok/s** (`116.7`/user) | **259.31 tok/s** (`64.8`/user) |
+
+Longer decode reached **231.5 tok/s** (`5.5 tok/cyc`, 768 tok) on `coding` (unit tests pass) and **203.0 tok/s** (`4.9 tok/cyc`, 1,024 tok) on `math` (`120 km` / `240 km` exact). Target weights are never re-quantized; only the `BF16` DFlash2 draft (`1.56 GB`) is packed to `af4g64` (`624 MB`) in memory by Synapse at load time.
+
+> **Apple9 M4 Pro roofline note:** Plain `M=1` hits **`85.1%`** of DRAM ceiling (`213.6 / 251.1 GB/s`). On `verify 8 + draft 8`, `Q6_K` `lm_head` hits `216–219 GB/s` (`86–87%`), while `Q4_K` (`14.22 MACs/byte`) is compute-bound on Apple9's FP32-pipe `bf16` `simdgroup_matrix` (`2.69 TMAC/s` measured peak → `189 GB/s` hard ceiling; Synapse runs at `147–150 GB/s`, `79%` of peak MMA). Tuned `S4` K-splits (`kApple9ProRegisterTiers`) cut `2560×9216` projection time by `7.0–8.9%` at `R=8` and `9.7–9.8%` at `R=16`.
+
 ---
 
 ## What Synapse Changed Over Upstream Splash
@@ -47,6 +63,13 @@ Measured on `Qwen4-35B-A3B` (5-prompt agent/coding suite via [`scripts/bench.sh`
 - [`runtime/model/MuseGlimmerVision.hpp`](runtime/model/MuseGlimmerVision.hpp) & [`runtime/ops/MuseGlimmerVision.cpp`](runtime/ops/MuseGlimmerVision.cpp): its perception encoder, loaded from a `muse-glimmer` mmproj (14-pixel patches), which rotates an image's rows at their own positions as text rather than by M-RoPE.
 - [`runtime/metal/kernels/shared/muse_glimmer_vision.metal`](runtime/metal/kernels/shared/muse_glimmer_vision.metal): the Metal vision kernels; [`dev/tests/engine/muse_glimmer_test.mm`](dev/tests/engine/muse_glimmer_test.mm) validates config inspection, normalization, logit finishing, KV2 gated paged attention (SWA-2047 RoPE + NoPE), and a Q8_0 GGUF round-trip.
 - [`scripts/serve_muse_glimmer.sh`](scripts/serve_muse_glimmer.sh): launches Muse Glimmer 1.5 with its vision tower, a 1M-capable context, and OpenAI/Anthropic endpoints.
+
+### 5. `Qwen3.5-4B` Dense Hybrid Support & Apple9 Pro Register Split Calibration
+- [`runtime/model/Qwen3_8.hpp`](runtime/model/Qwen3_8.hpp) & [`runtime/model/ModelDescriptor.hpp`](runtime/model/ModelDescriptor.hpp): Adds `kQwen3_5_4BLayout` (32 layers, `hidden=2560`, `ffn=9216`, 3:1 GDN/attention with `gdnValueHeads=32`, `qHeads=16`, `kvHeads=4`, `headDim=256`, tied embeddings).
+- [`runtime/model/GgufImage.cpp`](runtime/model/GgufImage.cpp): Tied-embedding fallback (`output.weight` → `token_embd.weight`) for checkpoints without a separate output tensor.
+- [`runtime/metal/kernels/shared/attention_qkv.metal`](runtime/metal/kernels/shared/attention_qkv.metal), [`runtime/metal/kernels/shared/paged_attention.metal`](runtime/metal/kernels/shared/paged_attention.metal), & [`runtime/ops/PagedAttention.cpp`](runtime/ops/PagedAttention.cpp): Adds `_kv4_g4` (`16/4`, `headDim=256`) QKV, split, and reduce attention kernels.
+- [`install/families.py`](install/families.py): Registers `Qwen3.5-4B` with default drafter `SpaceB-Lab/Qwen3.5-4B-DFlash2`.
+- [`runtime/ops/KernelCalibration.hpp`](runtime/ops/KernelCalibration.hpp): Adds `kApple9ProRegisterTiers` (`{{4, 256}, {16, 1024, 4}, {16, 2560, 8}}`) for 11–20 core Apple9 GPUs (M3/M4 Pro), cutting `2560×9216` register projections by `7.0–9.8%` and lifting overall DFlash2 speed by `+7.2%` (`161.63 → 173.27 tok/s` wall, `8:8` cycle `25.64 → 23.46 ms`).
 
 ---
 
@@ -154,6 +177,19 @@ Muse Glimmer 1.5 is a 30B **dense** vision-language model (no routed experts), s
 
 The server defaults to `127.0.0.1:8080`, 32K context, `int8` KV, and the engine's automatic memory planner. Override with `MODEL`, `CTX`, `MEM`, `KV_FORMAT`, and `PORT`; point `MODEL_DIR` at a local checkpoint to serve offline, or set `LANGUAGE_ONLY=1` to skip the vision tower. The DFlash2 draft is taken from the family's released one; set `DRAFT` to override.
 
+### Serve Qwen3.5-4B (GGUF + DFlash2)
+
+```zsh
+.venv/bin/python install/launcher.py serve \
+  --model "HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive" \
+  --model-dir /path/to/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf \
+  --draft-model /path/to/SpaceB-Lab-Qwen3.5-4B-DFlash2 \
+  --language-only \
+  --port 11438 \
+  --max-context 16384 \
+  --max-memory 8192M \
+  --kv-format int8
+```
 ---
 
 ## API Endpoints
@@ -179,7 +215,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ## Supported Architectures & Documentation
 
-Synapse retains Splash's full multi-family support (`Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Qwen3.5-122B-A10B`, `Qwen3.8-Flash-Next`, `Flint`, `Inkling-2-Mini`, `Muse-Glimmer-1.5`) across GGUF and MLX formats (`affine 2–8 bit`, `mxfp4`, `mxfp8`, `nvfp4`).
+Synapse retains Splash's full multi-family support (`Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Qwen3.5-122B-A10B`, `Qwen3.5-4B`, `Qwen3.8-Flash-Next`, `Flint`, `Inkling-2-Mini`, `Muse-Glimmer-1.5`) across GGUF and MLX formats (`affine 2–8 bit`, `mxfp4`, `mxfp8`, `nvfp4`).
 
 See [`docs/README.md`](docs/README.md) for upstream architecture, API details, and testing documentation.
 

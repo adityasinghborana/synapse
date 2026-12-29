@@ -947,7 +947,9 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   }
   Builder headImage(file, g, problems, "head.bin", layerImages, 2, options);
   head(headImage);
-  headImage.quantized("output.weight", g.vocabularySize, g.hiddenSize);
+  // Dense models such as Qwen3.5-4B tie output.weight to token_embd.weight.
+  headImage.quantized(file.find("output.weight") ? "output.weight" : "token_embd.weight", g.vocabularySize,
+                      g.hiddenSize);
   images.push_back(headImage.finish());
   Builder embedding(file, g, problems, "embedding.bin", g.vocabularySize, g.hiddenSize, options);
   embedding.embeddingRows("token_embd.weight");

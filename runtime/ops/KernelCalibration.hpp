@@ -319,6 +319,11 @@ struct KernelCalibration final {
 // sixteen of 512 inputs: 11-17% less time on Flash-Next's Q8_0 320 x 10240
 // (20-core M5 Pro); eight take up to 21% more on a 10-core M4.
 inline constexpr SplitTier kRegisterTiers[] = {{4, 256}, {32, 1024}, {3, 512, 16}};
+// Apple9 Pro (16-core M4 Pro): 2560-column register projections run 7-9% faster
+// on 4 K-splits than 8 (Q4_K 2560x9216: 0.0905 vs 0.0992 ms; Q6_K: 0.1103 vs
+// 0.1186 ms; af4g64: 0.0877 vs 0.0961 ms), while K=20480 still prefers 8
+// (0.1790 vs 0.1904 ms) and wide K=2560 shapes prefer 2.
+inline constexpr SplitTier kApple9ProRegisterTiers[] = {{4, 256}, {16, 1024, 4}, {16, 2560, 8}};
 // Apple10 and Apple11 split the register tile below one wave only to two
 // threadgroups per core: at 4-16 rows Inkling-2-Mini's k (1024 x 2304, 16
 // column tiles) took 15-27% less time on four partitions than on the eight
@@ -870,7 +875,11 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
             device.memoryBytesPerSecond};
-  return {cores, cores > kApple9ProGpuCores ? kApple9LargeProjection : kApple9Projection, kApple9FloatTile,
+  ProjectionCalibration apple9Projection =
+      cores > kApple9ProGpuCores ? kApple9LargeProjection : kApple9Projection;
+  if (cores > kApple9SmallGpuCores && cores <= kApple9ProGpuCores)
+    apple9Projection.registerSplits = TierLaw{kApple9ProRegisterTiers};
+  return {cores, apple9Projection, kApple9FloatTile,
           kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, device.memoryBytesPerSecond};
 }
 
