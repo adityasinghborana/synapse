@@ -1,6 +1,6 @@
 #include "MuseGlimmerVision.hpp"
 
-#include "Checked.hpp"
+#include "metal/abi/DenseAttention.h"
 #include "metal/abi/Vision.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/DenseAttention.hpp"
@@ -8,10 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 #include <string>
-#include <utility>
+#include <tuple>
 #include <vector>
 
 namespace splash::ops {
@@ -20,67 +19,52 @@ namespace {
 using metal::CommandGraph;
 using metal::MetalBuffer;
 
-constexpr uint64_t kBf16Bytes = 2;
-constexpr uint64_t kFloatBytes = 4;
-
-// The one tower muse_glimmer_vision.metal is specialized for; its
-// projections' sizes are DenseLinear's to check (requireWeights). Its heads
-// of 96 need no padding for the dense attention.
+// The tower muse_glimmer_vision.metal is specialized for. Its depth and its projector's width are its weights' to set.
 constexpr VisionLayout kTower = kMuseGlimmerVisionLayout;
-static_assert(kTower.headDimension == 96 && kTower.heads * kTower.headDimension == kTower.hiddenSize &&
+static_assert(kTower.heads * kTower.headDimension == kTower.hiddenSize &&
+                  kTower.headDimension == splash_dense_attention_padded(kTower.headDimension) &&
                   kTower.mergedHiddenSize == kTower.hiddenSize * kTower.spatialMerge * kTower.spatialMerge,
               "Muse Glimmer vision kernels' assumptions");
-constexpr uint32_t kWindow = SPLASH_MUSE_VISION_WINDOW;
+// A window's side in patches. A block attends each window or the whole image.
+constexpr uint32_t kWindowSide = kTower.positionGridSide;
+// The MLP runs over the rows in runs of this many, which keeps its wide scratch small.
+constexpr uint32_t kMlpRows = 4096;
+static_assert(kMlpRows % 64 == 0, "an MLP run starts on a whole row tile");
 
-// The rows of each head's query, key and value plane for an encoder of
-// maximumPatches: its tokens' whole key tiles and one tile more, so that a
-// window's attention, which reads whole 128-key tiles from its first row,
-// stays inside them.
-uint32_t planeRows(uint32_t maximumPatches) {
-  return DenseAttention::paddedKeys(maximumPatches) + 128;
-}
-
-// Scratch tensor byte sizes for one encoder sized to maximumPatches. The
-// projections read whole row tiles, attention whole key tiles; the pixel
-// shuffle's rows (merged, 6144) and the adapter's two outputs (merged, 4096)
-// reuse the q/k/v, intermediate and context rows.
-std::array<uint64_t, 11> scratchLayout(const VisionLayout &layout, uint32_t maximumPatches) {
+// A last window's attention reads a key tile past the q|k and v rows. Tensors share space only where one's use ends
+// before the other's begins.
+std::array<uint64_t, 8> scratchLayout(const VisionLayout &layout, uint32_t maximumPatches) {
   const uint64_t rows = DenseLinear::paddedRows(maximumPatches);
+  const uint64_t keyRows = rows + DenseAttention::paddedKeys(1);
   const uint64_t mergedRows = DenseLinear::paddedRows(maximumPatches / 4);
+  const uint64_t mlpRows = std::min<uint64_t>(rows, kMlpRows);
   const uint64_t hidden = layout.hiddenSize;
-  const uint64_t plane = uint64_t{layout.heads} * planeRows(maximumPatches) * layout.headDimension;
-  const uint64_t projector = layout.projectorHiddenSize;
   return {
-      rows * layout.paddedPatchDimension * kBf16Bytes,                                     // Patches
-      uint64_t{maximumPatches} * layout.headDimension * kFloatBytes,                       // RopeCos
-      uint64_t{maximumPatches} * layout.headDimension * kFloatBytes,                       // RopeSin
-      rows * hidden * kFloatBytes,                                                         // Hidden
-      rows * hidden * kBf16Bytes,                                                          // Normalized
-      std::max(rows * 3 * hidden, mergedRows * layout.mergedHiddenSize) * kBf16Bytes,      // Qkv
-      std::max(rows * layout.intermediateSize, mergedRows * projector) * kBf16Bytes,       // Intermediate
-      plane * kBf16Bytes,                                                                  // Queries
-      plane * kBf16Bytes,                                                                  // Keys
-      plane * kBf16Bytes,                                                                  // Values
-      std::max(rows * hidden, mergedRows * projector) * kBf16Bytes,                        // Context
+      rows * std::max<uint64_t>(layout.paddedPatchDimension, hidden) * kBf16Bytes, // Patches
+      uint64_t{maximumPatches} * layout.headDimension * kFloatBytes,              // RopeCos
+      uint64_t{maximumPatches} * layout.headDimension * kFloatBytes,              // RopeSin
+      rows * hidden * kFloatBytes,                                                // Hidden
+      rows * hidden * kBf16Bytes,                                                 // Normalized
+      keyRows * 2 * hidden * kBf16Bytes,                                          // QueryKey
+      std::max(keyRows * hidden, mergedRows * layout.projectorHiddenSize) * kBf16Bytes, // Values
+      std::max({mlpRows * layout.intermediateSize, mergedRows * layout.mergedHiddenSize,
+                mergedRows * layout.projectorHiddenSize}) *
+          kBf16Bytes, // Intermediate
   };
 }
 
 void requireLayout(const VisionLayout &layout) {
-  if (layout != visionLayout(VisionTower::MuseGlimmer, layout.outputHiddenSize) || !layout.outputHiddenSize)
-    throw std::invalid_argument("Muse Glimmer vision kernels are specialized for its 50-block tower");
+  if (layout.tower != VisionTower::MuseGlimmer || !kernelsTake(layout))
+    throw std::invalid_argument("Muse Glimmer vision kernels are specialized for its tower's widths");
 }
 
-// Every weight the kernels read: bf16 [output][input] matrices, or Q8_0
-// planes of them (the blocks' and the projector's), with a bias per output
-// (the patch embedding's and the projector's zero), LayerNorm weights and
-// biases, and the learned position of every cell of the grid.
 void requireWeights(const VisionWeights &model) {
   const VisionLayout &layout = model.layout;
   if (model.blocks.size() != layout.depth)
     throw std::invalid_argument("vision tower holds " + std::to_string(model.blocks.size()) + " blocks, needs " +
                                 std::to_string(layout.depth));
-  const uint32_t hidden = layout.hiddenSize, merged = layout.mergedHiddenSize,
-                 projector = layout.projectorHiddenSize;
+  const uint32_t hidden = layout.hiddenSize, merged = layout.mergedHiddenSize;
+  const uint32_t projector = layout.projectorHiddenSize;
   DenseLinear::requireWeights(model.patchEmbedding, hidden, layout.paddedPatchDimension, "vision patch embedding");
   requireBytes(model.positionTable,
                uint64_t{layout.positionGridSide} * layout.positionGridSide * hidden * kBf16Bytes,
@@ -88,182 +72,135 @@ void requireWeights(const VisionWeights &model) {
   Normalization::requireLayer(model.inputNorm, hidden, "vision input norm");
   for (const VisionBlock &block : model.blocks) {
     Normalization::requireLayer(block.norm1, hidden, "vision attention norm");
-    DenseLinear::requireWeights(block.qkv, 3 * hidden, hidden, "vision q/k/v");
+    DenseLinear::requireWeights(block.qkv, 2 * hidden, hidden, "vision q/k");
+    DenseLinear::requireWeights(block.values, hidden, hidden, "vision v");
     DenseLinear::requireWeights(block.projection, hidden, hidden, "vision attention projection");
     Normalization::requireLayer(block.norm2, hidden, "vision MLP norm");
     DenseLinear::requireWeights(block.upProjection, layout.intermediateSize, hidden, "vision up projection");
     DenseLinear::requireWeights(block.downProjection, hidden, layout.intermediateSize, "vision down projection");
   }
   Normalization::requireLayer(model.mergerNorm, hidden, "vision output norm");
-  DenseLinear::requireWeights(model.mergerUpProjection, projector, merged, "vision adapter first projection");
-  DenseLinear::requireWeights(model.mergerDownProjection, projector, projector, "vision adapter second projection");
-  DenseLinear::requireWeights(model.mergerOutputProjection, layout.outputHiddenSize, projector,
-                              "vision language projection");
-}
-
-// Whether block `index` of `depth` attends the whole image: every fourth and
-// the last (vision_config.layer_types full_attention); the others attend
-// their window.
-constexpr bool attendsWholeImage(uint32_t index, uint32_t depth) noexcept {
-  return (index + 1) % 4 == 0 || index + 1 == depth;
-}
-
-// A window of the grid in window order: its first row and its rows.
-struct Window final {
-  uint32_t begin = 0;
-  uint32_t rows = 0;
-};
-
-// The grid's windows, in the order muse_glimmer_vision.metal lays their
-// patches out.
-std::vector<Window> windows(ImageGrid grid) {
-  std::vector<Window> result;
-  uint32_t cursor = 0;
-  for (uint32_t row = 0; row < grid.height; row += kWindow) {
-    const uint32_t height = std::min(kWindow, grid.height - row);
-    for (uint32_t column = 0; column < grid.width; column += kWindow) {
-      const uint32_t width = std::min(kWindow, grid.width - column);
-      result.push_back({cursor, height * width});
-      cursor += height * width;
-    }
-  }
-  return result;
+  DenseLinear::requireWeights(model.mergerUpProjection, projector, merged, "vision projector fc1");
+  DenseLinear::requireWeights(model.mergerHiddenProjection, projector, projector,
+                              "vision projector fc2");
+  DenseLinear::requireWeights(model.mergerDownProjection, layout.outputHiddenSize, projector,
+                              "vision projection");
 }
 
 } // namespace
 
 uint64_t MuseGlimmerVision::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
   requireLayout(layout);
-  if (!maximumPatches || maximumPatches % 4)
-    throw std::invalid_argument("vision scratch must cover a positive multiple of four patches");
-  uint64_t total = 0;
-  for (uint64_t bytes : scratchLayout(layout, maximumPatches)) {
-    const uint64_t aligned = alignUp(bytes);
-    if (aligned > std::numeric_limits<uint64_t>::max() - total)
-      throw std::overflow_error("vision scratch byte count overflows");
-    total += aligned;
-  }
-  return total;
+  requireEncoderPatches(maximumPatches);
+  static_assert(std::tuple_size_v<decltype(scratchLayout(layout, maximumPatches))> ==
+                static_cast<size_t>(Scratch::Count));
+  return ScratchArena::bytes(scratchLayout(layout, maximumPatches));
 }
 
+// The arena's padding rows stay finite: only finite rows are written over them.
 MuseGlimmerVision::MuseGlimmerVision(metal::MetalBackend &backend, const VisionWeights &model,
                                      uint32_t maximumPatches)
-    : backend_(backend), model_(model), maximumPatches_(maximumPatches), planeRows_(planeRows(maximumPatches)),
-      dense_(backend.capabilities()) {
-  const uint64_t total = scratchBytes(model.layout, maximumPatches);
+    : model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()),
+      attention_(backend.capabilities()) {
+  // Check the layout and sizes before the weights.
+  static_cast<void>(scratchBytes(model.layout, maximumPatches));
   requireWeights(model);
-  // New backend buffers are zero-filled, so padding rows read by whole tiles
-  // start finite.
-  arena_ = backend.allocateBuffer(total, metal::BufferStorage::Shared, "vision-scratch");
-  uint64_t cursor = 0;
-  const auto layout = scratchLayout(model.layout, maximumPatches);
-  for (uint32_t index = 0; index < layout.size(); ++index) {
-    offsets_[index] = cursor;
-    sizes_[index] = layout[index];
-    scratch_[index] = backend.view(arena_, cursor, layout[index]);
-    cursor += alignUp(layout[index]);
-  }
-  if (cursor != total) throw std::logic_error("vision scratch arena mismatch");
-}
-
-MetalBuffer MuseGlimmerVision::scratchFrom(Scratch tensor, uint64_t offsetBytes) const {
-  const auto index = static_cast<uint32_t>(tensor);
-  if (offsetBytes >= sizes_[index]) throw std::logic_error("vision window lies past its scratch tensor");
-  return backend_.view(arena_, offsets_[index] + offsetBytes, sizes_[index] - offsetBytes);
+  arena_ = ScratchArena(backend, scratchLayout(model.layout, maximumPatches));
 }
 
 void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pixels,
-                               const MetalBuffer &embeddings) const {
+                               const MetalBuffer &embeddings, EncoderBlocks blocks) const {
   const VisionLayout &layout = model_.layout;
   if (!grid.valid() || grid.patches() > maximumPatches_)
     throw std::invalid_argument("image grid exceeds the vision encoder");
+  // An image, or a video's group of two frames pooled by its tower's pool.
+  if (grid.frames != 1 && (grid.frames != kVideoGroupFrames || grid.pool != layout.videoPool))
+    throw std::invalid_argument("Muse Glimmer's vision encoder takes an image or a video's group of two frames");
   requireBytes(pixels, grid.pixelBytes(layout.patchSize), "image pixel");
   requireBytes(embeddings, uint64_t{grid.mergedTokens()} * layout.outputHiddenSize * kBf16Bytes, "image embedding");
 
   const auto tokens = static_cast<uint32_t>(grid.patches());
   const uint32_t merged = grid.mergedTokens();
-  const uint32_t hiddenSize = layout.hiddenSize, headDimension = layout.headDimension;
+  const uint32_t hiddenSize = layout.hiddenSize, heads = layout.heads, head = layout.headDimension;
   const uint32_t projector = layout.projectorHiddenSize;
-  const float epsilon = static_cast<float>(SPLASH_MUSE_VISION_NORM_EPSILON);
-  const MuseVisionParams params{grid.height, grid.width, tokens, planeRows_};
-  const float scale = 1.0F / std::sqrt(static_cast<float>(headDimension));
+  const float epsilon = static_cast<float>(SPLASH_MUSE_GLIMMER_VISION_NORM_EPSILON);
+  const float scale = 1.0F / std::sqrt(static_cast<float>(head));
+  const VisionGridParams gridParams{grid.height, grid.width};
+  const MuseGlimmerGridParams frameParams{grid.height, grid.width, grid.frames, grid.pool};
   const MetalBuffer &hidden = scratch(Scratch::Hidden);
   const MetalBuffer &normalized = scratch(Scratch::Normalized);
-  const MetalBuffer &qkv = scratch(Scratch::Qkv);
-  const MetalBuffer &context = scratch(Scratch::Context);
+  const MetalBuffer &queryKey = scratch(Scratch::QueryKey);
+  const MetalBuffer &values = scratch(Scratch::Values);
+  const MetalBuffer &context = scratch(Scratch::Patches);
   const MetalBuffer &intermediate = scratch(Scratch::Intermediate);
-
-  // Each head's plane of every token, its rows from `begin` on: queries,
-  // keys and values of 96 dimensions, and the output straight into the
-  // context rows the projection reads, each head's 96 dimensions after the
-  // heads before it.
-  const auto attention = [&](uint32_t begin) {
-    const uint64_t planeOffset = uint64_t{begin} * headDimension * kBf16Bytes;
-    const auto plane = [&](Scratch tensor) {
-      return HeadTensor{begin ? scratchFrom(tensor, planeOffset) : scratch(tensor), planeRows_ * headDimension,
-                        headDimension};
-    };
-    const MetalBuffer output =
-        begin ? scratchFrom(Scratch::Context, uint64_t{begin} * hiddenSize * kBf16Bytes) : context;
-    return DenseAttentionTensors{plane(Scratch::Queries), plane(Scratch::Keys), plane(Scratch::Values),
-                                 {output, headDimension, hiddenSize}};
+  const auto from = [](const MetalBuffer &buffer, uint64_t row, uint64_t width, uint64_t bytes) {
+    return buffer.from(row * width * bytes);
   };
-  const DenseAttentionTensors whole = attention(0);
-  // A window's tensors, views made once for every windowed block.
-  std::vector<std::pair<DenseAttentionTensors, uint32_t>> windowed;
-  for (const Window &window : windows(grid)) windowed.emplace_back(attention(window.begin), window.rows);
 
-  graph.add("muse_vision_patchify", {pixels, scratch(Scratch::Patches)}, params, {tokens, 1, 1});
-  // The positions start the rows the patch embedding (it has no bias) adds
-  // to; the LayerNorm after it starts the residual stream.
-  graph.add("muse_vision_prepare_positions",
-            {model_.positionTable, hidden, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)}, params,
-            {tokens, 1, 1});
-  dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.paddedPatchDimension, scratch(Scratch::Patches), hidden,
-             tokens, DenseEpilogue::Residual);
-  Normalization::addLayer(graph, hidden, model_.inputNorm, hidden, hiddenSize, tokens, epsilon,
-                          FloatOutput::Float32);
-
-  for (uint32_t index = 0; index < layout.depth; ++index) {
-    const VisionBlock &block = model_.blocks[index];
-    Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
-    dense_.add(graph, block.qkv, 3 * hiddenSize, hiddenSize, normalized, qkv, tokens);
-    // Rows past the tokens are zeroed so every 128-key tile is finite under
-    // the softmax mask.
-    graph.add("muse_vision_qkv_prepare",
-              {qkv, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin), scratch(Scratch::Queries),
-               scratch(Scratch::Keys), scratch(Scratch::Values)},
-              params, {planeRows_, 1, 1});
-    if (attendsWholeImage(index, layout.depth)) {
-      DenseAttention::add(graph, whole, layout.heads, headDimension, tokens, scale);
-    } else {
-      // A window's patches are consecutive rows, which attend each other
-      // alone: its keys past its rows lie past its dispatch's rows and are
-      // masked.
-      for (const auto &[tensors, rows] : windowed)
-        DenseAttention::add(graph, tensors, layout.heads, headDimension, rows, scale);
+  // The attention of a run of rows over its own keys alone, which lie after q's values in a q|k row.
+  struct Run {
+    DenseAttentionTensors tensors;
+    uint32_t rows;
+  };
+  const auto run = [&](uint32_t first, uint32_t rows) {
+    return Run{{{from(queryKey, first, 2 * hiddenSize, kBf16Bytes), head, 2 * hiddenSize},
+                {from(queryKey, 2 * uint64_t{first} + 1, hiddenSize, kBf16Bytes), head, 2 * hiddenSize},
+                {from(values, first, hiddenSize, kBf16Bytes), head, hiddenSize},
+                {from(context, first, hiddenSize, kBf16Bytes), head, hiddenSize}},
+               rows};
+  };
+  // Windows lie row-major, each one run of rows, as the kernels order them.
+  const std::vector<Run> whole{run(0, tokens)};
+  std::vector<Run> windows;
+  for (uint32_t top = 0, first = 0; top < grid.height; top += kWindowSide)
+    for (uint32_t left = 0; left < grid.width; left += kWindowSide) {
+      const uint32_t rows = std::min(kWindowSide, grid.height - top) * std::min(kWindowSide, grid.width - left);
+      windows.push_back(run(first, rows));
+      first += rows;
     }
-    dense_.add(graph, block.projection, hiddenSize, hiddenSize, context, hidden, tokens, DenseEpilogue::Residual);
-    Normalization::addLayer(graph, hidden, block.norm2, normalized, hiddenSize, tokens, epsilon);
-    dense_.add(graph, block.upProjection, layout.intermediateSize, hiddenSize, normalized, intermediate, tokens,
-               DenseEpilogue::GeluErf);
-    dense_.add(graph, block.downProjection, hiddenSize, layout.intermediateSize, intermediate, hidden, tokens,
-               DenseEpilogue::Residual);
+
+  if (!blocks.first) {
+    graph.add("muse_glimmer_vision_patchify", {pixels, scratch(Scratch::Patches)}, frameParams, {tokens, 1, 1});
+    // The patch embedding adds to the positions, and the LayerNorm after it starts the residual stream.
+    graph.add("muse_glimmer_vision_prepare_positions",
+              {model_.positionTable, hidden, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)}, gridParams,
+              {tokens, 1, 1});
+    dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.paddedPatchDimension, scratch(Scratch::Patches), hidden,
+               tokens, DenseEpilogue::Residual);
+    Normalization::addLayer(graph, hidden, model_.inputNorm, hidden, hiddenSize, tokens, epsilon, FloatOutput::Float32);
   }
 
-  // ln_post, then the pixel shuffle into the adapter's rows (merged, 6144),
-  // which the q/k/v rows hold; its two GELU projections into the
-  // intermediate and context rows, and the language projection into the
-  // embeddings, which their weightless RMS norm leaves in place.
+  for (uint32_t index = blocks.first; index < blocks.end; ++index) {
+    const VisionBlock &block = model_.blocks[index];
+    Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
+    dense_.add(graph, block.qkv, 2 * hiddenSize, hiddenSize, normalized, queryKey, tokens);
+    dense_.add(graph, block.values, hiddenSize, hiddenSize, normalized, values, tokens);
+    graph.add("muse_glimmer_vision_rope", {queryKey, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)},
+              {tokens, 1, 1});
+    for (const Run &attention : museGlimmerAttendsWhole(index, layout.depth) ? whole : windows)
+      attention_.add(graph, attention.tensors, heads, head, attention.rows, scale);
+    dense_.add(graph, block.projection, hiddenSize, hiddenSize, context, hidden, tokens, DenseEpilogue::Residual);
+    Normalization::addLayer(graph, hidden, block.norm2, normalized, hiddenSize, tokens, epsilon);
+    for (uint32_t first = 0; first < tokens; first += kMlpRows) {
+      const uint32_t rows = std::min(kMlpRows, tokens - first);
+      dense_.add(graph, block.upProjection, layout.intermediateSize, hiddenSize,
+                 from(normalized, first, hiddenSize, kBf16Bytes), intermediate, rows, DenseEpilogue::GeluErf);
+      dense_.add(graph, block.downProjection, hiddenSize, layout.intermediateSize, intermediate,
+                 from(hidden, first, hiddenSize, kFloatBytes), rows, DenseEpilogue::Residual);
+    }
+  }
+
+  if (blocks.end < layout.depth)
+    return;
+  // The projector's first rows reuse the v rows' space, its second ones the merger input's.
   Normalization::addLayer(graph, hidden, model_.mergerNorm, normalized, hiddenSize, tokens, epsilon);
-  graph.add("muse_vision_pixel_shuffle", {normalized, qkv}, params, {merged, 1, 1});
-  dense_.add(graph, model_.mergerUpProjection, projector, layout.mergedHiddenSize, qkv, intermediate, merged,
+  graph.add("muse_glimmer_vision_merge", {normalized, intermediate}, frameParams, {merged, 1, 1});
+  dense_.add(graph, model_.mergerUpProjection, projector, layout.mergedHiddenSize, intermediate, values,
+             merged, DenseEpilogue::GeluErf);
+  dense_.add(graph, model_.mergerHiddenProjection, projector, projector, values, intermediate, merged,
              DenseEpilogue::GeluErf);
-  dense_.add(graph, model_.mergerDownProjection, projector, projector, intermediate, context, merged,
-             DenseEpilogue::GeluErf);
-  dense_.add(graph, model_.mergerOutputProjection, layout.outputHiddenSize, projector, context, embeddings, merged);
-  Normalization::addUnweightedRms(graph, embeddings, embeddings, layout.outputHiddenSize, merged,
-                                  static_cast<float>(SPLASH_MUSE_EMBEDDING_NORM_EPSILON));
+  dense_.add(graph, model_.mergerDownProjection, layout.outputHiddenSize, projector, intermediate, embeddings,
+             merged);
 }
 
 } // namespace splash::ops

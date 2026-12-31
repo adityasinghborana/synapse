@@ -11,4 +11,3 @@ __pycache__/
 dist/
 app/.build/
 install/download-token
-results/
