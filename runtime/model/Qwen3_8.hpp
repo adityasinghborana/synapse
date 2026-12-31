@@ -75,7 +75,8 @@ inline constexpr Qwen3_8Layout kQwen3_5_4BLayout{
                       .narrowDraftVocabulary = kQwenNarrowDraftVocabulary,
                       .ffnKind = QwenFfnKind::Dense,
                       .intermediateSize = 9216},
-                     "Qwen3.5-4B"}};
+                     "Qwen3.5-4B",
+                     true}};
 
 struct Qwen3_8LayerWeights final {
   ops::NormWeights inputNorm;

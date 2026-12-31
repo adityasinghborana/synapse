@@ -23,9 +23,6 @@ namespace {
 using metal::CommandGraph;
 using metal::MetalBuffer;
 
-constexpr VisionLayout kTower{};
-constexpr uint32_t kQkDimension = splash_dense_attention_padded(kTower.headDimension);
-
 // Projections read whole row tiles, attention whole key tiles, and the merger four patches' normalized rows as one.
 std::array<uint64_t, 11> scratchLayout(const VisionLayout &layout,
                                        uint32_t maximumPatches) {
@@ -34,6 +31,7 @@ std::array<uint64_t, 11> scratchLayout(const VisionLayout &layout,
   const uint64_t mergedRows = DenseLinear::paddedRows(maximumPatches / 4);
   const uint64_t hidden = layout.hiddenSize;
   const uint64_t headRows = uint64_t{layout.heads} * padded;
+  const uint64_t qkDimension = splash_dense_attention_padded(layout.headDimension);
   return {
       rows * layout.patchDimension * kBf16Bytes,                 // Patches
       uint64_t{maximumPatches} * layout.headDimension * kFloatBytes, // RopeCos
@@ -44,18 +42,18 @@ std::array<uint64_t, 11> scratchLayout(const VisionLayout &layout,
       std::max(rows * 3 * hidden, mergedRows * layout.mergedHiddenSize) *
           kBf16Bytes,                                            // Qkv
       rows * layout.paddedIntermediateSize * kBf16Bytes,         // Intermediate
-      headRows * kQkDimension * kBf16Bytes,                      // Queries
-      headRows * kQkDimension * kBf16Bytes,                      // Keys
+      headRows * qkDimension * kBf16Bytes,                       // Queries
+      headRows * qkDimension * kBf16Bytes,                       // Keys
       headRows * layout.headDimension * kBf16Bytes,              // Values
       rows * hidden * kBf16Bytes,                                // Context
   };
 }
 
 void requireLayout(const VisionLayout &layout) {
-  // Only the width of the projection into the text model varies between targets.
+  // Qwen vision kernels cover the 27-block (1152/72) and compact 24-block (1024/64) towers.
   if (layout.tower != VisionTower::Qwen || !kernelsTake(layout)) {
     throw std::invalid_argument(
-        "vision kernels are specialized for the Qwen3.5 27-block tower");
+        "vision kernels are specialized for the Qwen3.5 27-block and 24-block towers");
   }
 }
 
@@ -191,10 +189,12 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   const VisionGridParams gridParams{grid.height, grid.width};
   const VisionQkvParams qkvParams{tokens, padded};
   // The output goes straight to the context rows the projection reads.
+  const uint32_t qkDimension = splash_dense_attention_padded(layout.headDimension);
+  const char *const kernelSuffix = layout.hiddenSize == 1024 ? "_h1024_d64" : "";
   const auto plane = [&](Scratch tensor, uint32_t width) {
     return HeadTensor{scratch(tensor), padded * width, width};
   };
-  const DenseAttentionTensors attention{plane(Scratch::Queries, kQkDimension), plane(Scratch::Keys, kQkDimension),
+  const DenseAttentionTensors attention{plane(Scratch::Queries, qkDimension), plane(Scratch::Keys, qkDimension),
                                         plane(Scratch::Values, layout.headDimension),
                                         {scratch(Scratch::Context), layout.headDimension, layout.hiddenSize}};
   const float scale = 1.0F / std::sqrt(static_cast<float>(layout.headDimension));
@@ -207,7 +207,7 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
     graph.add("vision_patchify", {pixels, scratch(Scratch::Patches)}, gridParams,
               {tokens, 1, 1});
     // The positions start the residual stream the patch embedding adds to.
-    graph.add("vision_prepare_positions",
+    graph.add(std::string("vision_prepare_positions") + kernelSuffix,
               {model_.positionTable, hidden, scratch(Scratch::RopeCos),
                scratch(Scratch::RopeSin)},
               gridParams, {tokens, 1, 1});
@@ -220,7 +220,7 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
     Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
     dense_.add(graph, block.qkv, 3 * hiddenSize, hiddenSize, normalized, qkv, tokens);
     // Zeroes the padded key tokens too, so that every key tile is finite under the softmax mask.
-    graph.add("vision_qkv_prepare",
+    graph.add(std::string("vision_qkv_prepare") + kernelSuffix,
               {qkv, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin),
                scratch(Scratch::Queries), scratch(Scratch::Keys),
                scratch(Scratch::Values)},

@@ -46,6 +46,21 @@ struct VisionLayout final {
   bool operator==(const VisionLayout &) const = default;
 };
 
+// Qwen3.5-4B's compact vision tower (24 blocks, 1024 hidden, head_dim 64, intermediate 4096).
+inline constexpr VisionLayout kQwenSmallVisionLayout{.tower = VisionTower::Qwen,
+                                                     .depth = 24,
+                                                     .hiddenSize = 1024,
+                                                     .patchDimension = 1536,
+                                                     .paddedPatchDimension = 1536,
+                                                     .intermediateSize = 4096,
+                                                     .paddedIntermediateSize = 4096,
+                                                     .mergedHiddenSize = 4096,
+                                                     .heads = 16,
+                                                     .headDimension = 64,
+                                                     .positionGridSide = 48,
+                                                     .patchSize = 16,
+                                                     .spatialMerge = 2};
+
 // The tower of clip.vision.projector_type inkling2v.
 inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling,
                                                    .depth = 23,
@@ -100,18 +115,25 @@ inline constexpr VisionLayout kPixtralVisionLayout{.tower = VisionTower::Pixtral
   return (block + 1) % 4 == 0 || block == depth - 1;
 }
 
-[[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
+[[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize,
+                                                  bool compact = false) noexcept {
   VisionLayout layout = tower == VisionTower::Inkling       ? kInklingVisionLayout
                         : tower == VisionTower::MuseGlimmer ? kMuseGlimmerVisionLayout
                         : tower == VisionTower::Pixtral     ? kPixtralVisionLayout
+                        : compact                           ? kQwenSmallVisionLayout
                                                             : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
 }
 
 // Whether the tower's kernels encode this layout, for a text model of any width; Muse Glimmer's take any depth and
-// projector width.
+// projector width, and Qwen's take both the 27-block and 24-block (4B) towers.
 [[nodiscard]] constexpr bool kernelsTake(const VisionLayout &layout) noexcept {
+  if (layout.tower == VisionTower::Qwen) {
+    VisionLayout full = visionLayout(VisionTower::Qwen, layout.outputHiddenSize, false);
+    VisionLayout small = visionLayout(VisionTower::Qwen, layout.outputHiddenSize, true);
+    return layout.outputHiddenSize && (layout == full || layout == small);
+  }
   VisionLayout kernels = visionLayout(layout.tower, layout.outputHiddenSize);
   if (layout.tower == VisionTower::MuseGlimmer && layout.depth && layout.projectorHiddenSize) {
     kernels.depth = layout.depth;

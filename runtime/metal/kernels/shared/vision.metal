@@ -10,8 +10,6 @@ using namespace metal;
 
 constant ushort kVisionHeads = 16;
 constant ushort kVisionHeadDim = 72;
-// Padded as the dense attention reads them.
-constant ushort kVisionQkDim = splash_dense_attention_padded(kVisionHeadDim);
 constant ushort kVisionHidden = 1152;
 constant ushort kVisionPatch = 16;
 constant ushort kVisionPatchDim = 1536;  // 3 channels x 2 temporal x 16 x 16
@@ -60,6 +58,47 @@ inline void vision_bilinear_taps(uint index, uint size, thread uint *tap,
     }
 }
 
+template <ushort kHidden, ushort kHeadDim>
+inline void vision_prepare_positions_impl(
+    device const bfloat *table,
+    device float *hidden,
+    device float *rope_cos,
+    device float *rope_sin,
+    constant VisionGridParams &params,
+    uint token,
+    uint thread_index)
+{
+    device float *out = hidden + ulong(token) * kHidden;
+    uint2 position = merge_block_position(token, params.grid_width);
+    uint row_taps[2], col_taps[2];
+    float row_weights[2], col_weights[2];
+    vision_bilinear_taps(position.x, params.grid_height, row_taps, row_weights);
+    vision_bilinear_taps(position.y, params.grid_width, col_taps, col_weights);
+
+    for (uint dim = thread_index; dim < kHidden; dim += 256) {
+        float blended = 0.0f;
+        for (uint h = 0; h < 2; ++h) {
+            for (uint w = 0; w < 2; ++w) {
+                blended += row_weights[h] * col_weights[w] *
+                    float(table[(ulong(row_taps[h]) * kVisionGridSide +
+                                 col_taps[w]) * kHidden + dim]);
+            }
+        }
+        out[dim] = blended;
+    }
+
+    if (thread_index < kHeadDim) {
+        constexpr uint frequencies = kHeadDim / 4;
+        uint frequency = thread_index % frequencies;
+        bool column = (thread_index / frequencies) & 1;
+        float inverse = pow(kVisionRopeTheta,
+                            -float(2 * frequency) / float(kHeadDim / 2));
+        float angle = float(column ? position.y : position.x) * inverse;
+        rope_cos[ulong(token) * kHeadDim + thread_index] = cos(angle);
+        rope_sin[ulong(token) * kHeadDim + thread_index] = sin(angle);
+    }
+}
+
 kernel void vision_prepare_positions(
     device const bfloat *table [[buffer(0)]],
     device float *hidden [[buffer(1)]],
@@ -69,39 +108,74 @@ kernel void vision_prepare_positions(
     uint token [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
-    device float *out = hidden + ulong(token) * kVisionHidden;
-    uint2 position = merge_block_position(token, params.grid_width);
-    uint row_taps[2], col_taps[2];
-    float row_weights[2], col_weights[2];
-    vision_bilinear_taps(position.x, params.grid_height, row_taps, row_weights);
-    vision_bilinear_taps(position.y, params.grid_width, col_taps, col_weights);
-
-    for (uint dim = thread_index; dim < kVisionHidden; dim += 256) {
-        float blended = 0.0f;
-        for (uint h = 0; h < 2; ++h) {
-            for (uint w = 0; w < 2; ++w) {
-                blended += row_weights[h] * col_weights[w] *
-                    float(table[(ulong(row_taps[h]) * kVisionGridSide +
-                                 col_taps[w]) * kVisionHidden + dim]);
-            }
-        }
-        out[dim] = blended;
-    }
-
-    if (thread_index < kVisionHeadDim) {
-        constexpr uint frequencies = kVisionHeadDim / 4;  // 18
-        uint frequency = thread_index % frequencies;
-        bool column = (thread_index / frequencies) & 1;
-        float inverse = pow(kVisionRopeTheta,
-                            -float(2 * frequency) / float(kVisionHeadDim / 2));
-        float angle = float(column ? position.y : position.x) * inverse;
-        rope_cos[ulong(token) * kVisionHeadDim + thread_index] = cos(angle);
-        rope_sin[ulong(token) * kVisionHeadDim + thread_index] = sin(angle);
-    }
+    vision_prepare_positions_impl<kVisionHidden, kVisionHeadDim>(
+        table, hidden, rope_cos, rope_sin, params, token, thread_index);
 }
 
-// Q, K: (heads, padded_tokens, 80); V: (heads, padded_tokens, 72). Padded tokens are zeros, finite
+kernel void vision_prepare_positions_h1024_d64(
+    device const bfloat *table [[buffer(0)]],
+    device float *hidden [[buffer(1)]],
+    device float *rope_cos [[buffer(2)]],
+    device float *rope_sin [[buffer(3)]],
+    constant VisionGridParams &params [[buffer(4)]],
+    uint token [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]])
+{
+    vision_prepare_positions_impl<1024, 64>(
+        table, hidden, rope_cos, rope_sin, params, token, thread_index);
+}
+
+// Q, K: (heads, padded_tokens, padded_head_dim); V: (heads, padded_tokens, head_dim). Padded tokens are zeros, finite
 // under the softmax mask.
+
+template <ushort kHidden, ushort kHeadDim>
+inline void vision_qkv_prepare_impl(
+    device const bfloat *qkv,
+    device const float *rope_cos,
+    device const float *rope_sin,
+    device bfloat *queries,
+    device bfloat *keys,
+    device bfloat *values,
+    constant VisionQkvParams &params,
+    uint token,
+    uint thread_index)
+{
+    constexpr ushort kQkDim = splash_dense_attention_padded(kHeadDim);
+    constexpr ushort half_dim = kHeadDim / 2;
+    const bool valid = token < params.tokens;
+    device const bfloat *row =
+        qkv + ulong(token) * 3 * kVisionHeads * kHeadDim;
+    device const float *cos_row = rope_cos + ulong(token) * kHeadDim;
+    device const float *sin_row = rope_sin + ulong(token) * kHeadDim;
+
+    for (uint index = thread_index;
+         index < uint(kVisionHeads) * kQkDim; index += 256) {
+        uint head = index / kQkDim;
+        uint dim = index % kQkDim;
+        ulong head_row = ulong(head) * params.padded_tokens + token;
+        ulong plane = head_row * kQkDim + dim;
+        if (!valid || dim >= kHeadDim) {
+            queries[plane] = bfloat(0.0f);
+            keys[plane] = bfloat(0.0f);
+            if (dim < kHeadDim) {
+                values[head_row * kHeadDim + dim] = bfloat(0.0f);
+            }
+            continue;
+        }
+        uint base = head * kHeadDim + dim;
+        uint rotated = head * kHeadDim +
+            (dim < half_dim ? dim + half_dim : dim - half_dim);
+        float sign = dim < half_dim ? -1.0f : 1.0f;
+        float cos_value = cos_row[dim];
+        float sin_value = sin_row[dim];
+        queries[plane] = bfloat(float(row[base]) * cos_value +
+            sign * float(row[rotated]) * sin_value);
+        keys[plane] = bfloat(float(row[kHidden + base]) * cos_value +
+            sign * float(row[kHidden + rotated]) * sin_value);
+        values[head_row * kHeadDim + dim] =
+            bfloat(float(row[2 * kHidden + base]));
+    }
+}
 
 kernel void vision_qkv_prepare(
     device const bfloat *qkv [[buffer(0)]],
@@ -114,38 +188,21 @@ kernel void vision_qkv_prepare(
     uint token [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
-    constexpr ushort half_dim = kVisionHeadDim / 2;
-    const bool valid = token < params.tokens;
-    device const bfloat *row =
-        qkv + ulong(token) * 3 * kVisionHeads * kVisionHeadDim;
-    device const float *cos_row = rope_cos + ulong(token) * kVisionHeadDim;
-    device const float *sin_row = rope_sin + ulong(token) * kVisionHeadDim;
+    vision_qkv_prepare_impl<kVisionHidden, kVisionHeadDim>(
+        qkv, rope_cos, rope_sin, queries, keys, values, params, token, thread_index);
+}
 
-    for (uint index = thread_index;
-         index < uint(kVisionHeads) * kVisionQkDim; index += 256) {
-        uint head = index / kVisionQkDim;
-        uint dim = index % kVisionQkDim;
-        ulong head_row = ulong(head) * params.padded_tokens + token;
-        ulong plane = head_row * kVisionQkDim + dim;
-        if (!valid || dim >= kVisionHeadDim) {
-            queries[plane] = bfloat(0.0f);
-            keys[plane] = bfloat(0.0f);
-            if (dim < kVisionHeadDim) {
-                values[head_row * kVisionHeadDim + dim] = bfloat(0.0f);
-            }
-            continue;
-        }
-        uint base = head * kVisionHeadDim + dim;
-        uint rotated = head * kVisionHeadDim +
-            (dim < half_dim ? dim + half_dim : dim - half_dim);
-        float sign = dim < half_dim ? -1.0f : 1.0f;
-        float cos_value = cos_row[dim];
-        float sin_value = sin_row[dim];
-        queries[plane] = bfloat(float(row[base]) * cos_value +
-            sign * float(row[rotated]) * sin_value);
-        keys[plane] = bfloat(float(row[kVisionHidden + base]) * cos_value +
-            sign * float(row[kVisionHidden + rotated]) * sin_value);
-        values[head_row * kVisionHeadDim + dim] =
-            bfloat(float(row[2 * kVisionHidden + base]));
-    }
+kernel void vision_qkv_prepare_h1024_d64(
+    device const bfloat *qkv [[buffer(0)]],
+    device const float *rope_cos [[buffer(1)]],
+    device const float *rope_sin [[buffer(2)]],
+    device bfloat *queries [[buffer(3)]],
+    device bfloat *keys [[buffer(4)]],
+    device bfloat *values [[buffer(5)]],
+    constant VisionQkvParams &params [[buffer(6)]],
+    uint token [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]])
+{
+    vision_qkv_prepare_impl<1024, 64>(
+        qkv, rope_cos, rope_sin, queries, keys, values, params, token, thread_index);
 }

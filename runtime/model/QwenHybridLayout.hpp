@@ -246,6 +246,8 @@ struct QwenHybridLayout : QwenTargetDimensions {
 
   // As install/families.py names it.
   std::string_view family;
+  // Uses Qwen3.5-4B's compact 24-block, 1024-hidden vision tower.
+  bool compactVision = false;
 
   [[nodiscard]] constexpr std::array<ops::RelativeAttentionVariant, 0> relativeAttention() const noexcept {
     return {};

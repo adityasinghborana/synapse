@@ -1313,7 +1313,13 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     dflashLayout.fractionalQ4 = true;
   }
   const ops::VisionLayout vision = std::visit(
-      [](const auto &layout) { return ops::visionLayout(layout.visionTower, layout.hiddenSize); }, *target);
+      [](const auto &layout) {
+        if constexpr (requires { layout.compactVision; })
+          return ops::visionLayout(layout.visionTower, layout.hiddenSize, layout.compactVision);
+        else
+          return ops::visionLayout(layout.visionTower, layout.hiddenSize);
+      },
+      *target);
   ModelDescriptor result =
       makeModelDescriptor(std::move(name), *target, dflashLayout, vision, targetSource, visionSource);
   // Sorted for lookup: an AutoRound export can have thousands of per-module overrides.
